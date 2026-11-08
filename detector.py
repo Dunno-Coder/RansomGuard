@@ -12,6 +12,7 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진
 다음: 차단(blocker.py), 복구(recover.py)
 """
 
+import argparse
 import json
 import math
 import time
@@ -70,7 +71,7 @@ NOTE_MIN_CONTENT_HITS = 2   # 내용 키워드가 2개 이상 나와야 의심 (
 
 # 신호별 가중치(최고점). 모든 신호를 더한 뒤 100으로 자른다.
 # 공격자가 쉽게 피할 수 있는 신호(확장자)는 낮게, 피할 수 없는 신호(엔트로피)는
-# 높게 준다. 어떤 신호도 혼자서는 임계값(80)에 닿지 못한다 (미끼 파일 제외 예정).
+# 높게 준다. 어떤 신호도 혼자서는 임계값(80)에 닿지 못한다 (미끼 파일 포함).
 WEIGHTS = {
     "burst": 30,   # 변경 급증
     "ext": 20,     # 확장자 일괄 변경
@@ -86,6 +87,77 @@ WEIGHTS = {
     # 랜섬노트는 점수에 넣지 않는다. 공격이 끝난 뒤 1개만 남길 수 있어서
     # 실시간 차단(kill) 판단에는 쓸 수 없기 때문. 대신 증거로만 기록한다.
 }
+
+# 파일 이벤트 하나하나(monitor)를 화면과 로그에 남길지.
+# 파일 1000개 실험에서는 수천 줄이 쌓이므로 --quiet 로 끌 수 있다.
+LOG_MONITOR = True
+
+
+# ---------------------------------------------------------------------------
+# 설정 파일(config.json)·명령줄로 설정 바꾸기
+# ---------------------------------------------------------------------------
+# 위에 적힌 값은 "기본값"이다. 실행할 때 아래 순서로 덮어쓴다 (뒤에 올수록 우선).
+#   1) 코드의 기본값  →  2) config.json  →  3) 명령줄 옵션(--threshold 등)
+# Suricata 같은 실제 탐지 시스템도 세부 설정은 파일에, 자주 바꾸는 것만 명령줄에 둔다.
+#
+# 감시 폴더(WATCH_DIR)는 일부러 여기에 넣지 않았다.
+# "모든 작업은 test_files/ 안에서만"이라는 안전 원칙을 설정으로 바꿀 수 없게 하기 위함.
+
+DEFAULT_CONFIG = BASE_DIR / "config.json"
+
+# config.json 의 이름 → 이 파일의 설정 변수 이름
+CONFIG_KEYS = {
+    "alert_threshold": "ALERT_THRESHOLD",
+    "window_seconds": "WINDOW_SECONDS",
+    "burst_min_files": "BURST_MIN_FILES",
+    "burst_max_files": "BURST_MAX_FILES",
+    "ext_min_files": "EXT_MIN_FILES",
+    "ext_max_files": "EXT_MAX_FILES",
+    "known_ext_max_files": "KNOWN_EXT_MAX_FILES",
+    "known_ransom_exts": "KNOWN_RANSOM_EXTS",
+    "entropy_sample_bytes": "ENTROPY_SAMPLE_BYTES",
+    "entropy_min_bytes": "ENTROPY_MIN_BYTES",
+    "entropy_high": "ENTROPY_HIGH",
+    "ent_min_files": "ENT_MIN_FILES",
+    "ent_max_files": "ENT_MAX_FILES",
+    "log_monitor": "LOG_MONITOR",
+}
+
+
+def apply_config(path):
+    """
+    설정 파일을 읽어 위의 설정 변수들을 덮어쓴다.
+
+    왜 모르는 이름에 경고를 하나?
+      "threshhold": 70 처럼 오타를 내면, 경고가 없을 때는 조용히 무시되고
+      기본값 80으로 실험하게 된다. 측정 결과가 엉뚱해져도 원인을 찾기 어렵다.
+    """
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+
+    for key, value in data.items():
+        if key == "weights":
+            for signal, weight in value.items():
+                if signal in WEIGHTS:
+                    WEIGHTS[signal] = weight
+                else:
+                    print(f"⚠️  설정 경고: weights 에 모르는 신호 '{signal}' (무시함)")
+        elif key in CONFIG_KEYS:
+            var = CONFIG_KEYS[key]
+            # 확장자 목록은 JSON 에선 리스트([...])지만, 코드에선 집합(set)으로 쓴다
+            if isinstance(globals()[var], set):
+                value = {v.lower() for v in value}
+            globals()[var] = value
+        else:
+            print(f"⚠️  설정 경고: 모르는 설정 이름 '{key}' (무시함, 오타인지 확인하세요)")
+
+
+def current_settings():
+    """지금 적용된 설정을 모아서 돌려준다. 시작할 때 로그에 남겨 실험 조건을 기록한다."""
+    settings = {key: globals()[var] for key, var in CONFIG_KEYS.items()}
+    settings["known_ransom_exts"] = sorted(settings["known_ransom_exts"])
+    settings["weights"] = dict(WEIGHTS)
+    return settings
 
 
 # ---------------------------------------------------------------------------
@@ -315,8 +387,9 @@ class RansomEventHandler(FileSystemEventHandler):
             return
         src = Path(event.src_path).name
         dest = Path(event.dest_path).name
-        print(f"[이름변경] {src} → {dest}")
-        log_event("monitor", file=dest, reason=f"이름 변경: {src} → {dest}")
+        if LOG_MONITOR:
+            print(f"[이름변경] {src} → {dest}")
+            log_event("monitor", file=dest, reason=f"이름 변경: {src} → {dest}")
 
         # 확장자 변경 방식 (가): 이름 바꾸기. 바뀌기 전후의 확장자를 비교한다.
         # Path("메모.txt.locked").suffix → ".locked" (마지막 점 뒤만 본다)
@@ -390,8 +463,9 @@ class RansomEventHandler(FileSystemEventHandler):
         if is_directory:
             return
         name = Path(path).name
-        print(f"[{kind}] {name}")
-        log_event("monitor", file=name, reason=f"파일 {kind}")
+        if LOG_MONITOR:
+            print(f"[{kind}] {name}")
+            log_event("monitor", file=name, reason=f"파일 {kind}")
         if kind in ("생성", "수정"):
             self._check_entropy(path)
             self._check_ransom_note(path)
@@ -501,7 +575,45 @@ class RansomEventHandler(FileSystemEventHandler):
 # ---------------------------------------------------------------------------
 # 실행부
 # ---------------------------------------------------------------------------
+def parse_args():
+    """명령줄 옵션. 실험할 때 자주 바꾸는 것만 둔다 (나머지는 config.json 에서)."""
+    parser = argparse.ArgumentParser(description="랜섬웨어 행위 기반 탐지 엔진")
+    parser.add_argument("--config", type=Path, default=None,
+                        help="설정 파일 경로 (기본: config.json, 없으면 코드 기본값 사용)")
+    parser.add_argument("--threshold", type=int, default=None,
+                        help="경보 임계값 (기본 80)")
+    parser.add_argument("--window", type=int, default=None,
+                        help="최근 몇 초를 볼지 (기본 10)")
+    parser.add_argument("--quiet", action="store_true",
+                        help="파일 이벤트 하나하나(monitor)를 화면·로그에 남기지 않음")
+    return parser.parse_args()
+
+
 def main():
+    global ALERT_THRESHOLD, WINDOW_SECONDS, LOG_MONITOR
+    args = parse_args()
+
+    # 1) 코드 기본값 → 2) 설정 파일
+    if args.config is not None:
+        if not args.config.exists():
+            print(f"설정 파일이 없습니다: {args.config}")
+            return
+        config_used = args.config
+    elif DEFAULT_CONFIG.exists():
+        config_used = DEFAULT_CONFIG
+    else:
+        config_used = None
+    if config_used:
+        apply_config(config_used)
+
+    # 3) 명령줄 옵션이 가장 우선
+    if args.threshold is not None:
+        ALERT_THRESHOLD = args.threshold
+    if args.window is not None:
+        WINDOW_SECONDS = args.window
+    if args.quiet:
+        LOG_MONITOR = False
+
     if not WATCH_DIR.exists():
         print(f"감시 폴더가 없습니다: {WATCH_DIR}")
         print("먼저 'python setup_test_files.py' 를 실행하세요.")
@@ -513,10 +625,16 @@ def main():
     observer.schedule(RansomEventHandler(), str(WATCH_DIR), recursive=True)
     observer.start()
 
+    config_name = config_used.name if config_used else "없음(코드 기본값)"
     print(f"[감시 시작] {WATCH_DIR}")
-    print(f"윈도우 {WINDOW_SECONDS}초 / 경보 임계값 {ALERT_THRESHOLD}점")
+    print(f"설정 파일: {config_name}")
+    print(f"윈도우 {WINDOW_SECONDS}초 / 경보 임계값 {ALERT_THRESHOLD}점 / 가중치 {WEIGHTS}")
+    if not LOG_MONITOR:
+        print("(--quiet: 파일 이벤트 하나하나는 표시하지 않음)")
     print("종료하려면 Ctrl+C 를 누르세요.\n")
-    log_event("monitor", reason="감시 시작")
+    # 실제로 적용된 설정을 로그에 남긴다 → 나중에 log.jsonl 만 봐도 실험 조건을 알 수 있다
+    log_event("monitor", reason=f"감시 시작 (설정 파일: {config_name})",
+              settings=current_settings())
 
     try:
         # 감시는 observer 가 별도 스레드(동시에 도는 작업 흐름)에서 처리한다.
