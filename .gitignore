@@ -4,3 +4,4 @@ test_files/
 .idea/
 .venv/
 backup_vault/
+blocked_processes.json

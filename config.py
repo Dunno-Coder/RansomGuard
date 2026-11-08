@@ -110,6 +110,35 @@ OBSERVER_TIMEOUT = 0.01
 # 파일 1000개 실험에서는 수천 줄이 쌓이므로 --quiet 로 끌 수 있다.
 LOG_MONITOR = True
 
+# ---------------------------------------------------------------------------
+# 차단(blocker.py) 설정
+# ---------------------------------------------------------------------------
+# 차단한 프로그램 목록 (재실행 방지에 쓴다). 프로그램을 껐다 켜도 유지되도록 파일에 둔다.
+BLOCKLIST_FILE = BASE_DIR / "blocked_processes.json"
+
+# True 면 "죽였을 프로세스"를 기록만 하고 실제로는 죽이지 않는다 (오탐 확인용 연습 모드).
+BLOCK_DRY_RUN = False
+
+# 재실행 감시 주기(초). 짧을수록 빨리 잡지만 CPU 를 더 쓴다.
+# 새로 생긴 프로세스만 검사하므로 0.2초여도 부담이 작다.
+GUARD_INTERVAL = 0.2
+
+# 절대 죽이지 않을 프로세스 이름. 이걸 죽이면 Windows 가 멈추거나(csrss 등)
+# 사용자의 바탕화면이 사라진다(explorer). 오탐 하나로 시스템이 망가지는 것을 막는 안전장치.
+PROTECTED_PROCESS_NAMES = {
+    "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
+    "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "fontdrvhost.exe",
+    "dwm.exe", "explorer.exe", "msmpeng.exe", "securityhealthservice.exe",
+}
+
+# 스크립트를 실행해 주는 "통역 프로그램". 범인이 python.exe 라고 python.exe 자체를
+# 막으면 탐지 엔진(이것도 python)까지 막힌다. 그래서 이 프로그램들은 "무엇을 실행했나"
+# (명령줄에 적힌 스크립트 파일)로 범인을 구분한다.
+INTERPRETERS = {
+    "python.exe", "pythonw.exe", "py.exe", "powershell.exe", "pwsh.exe", "cmd.exe",
+    "wscript.exe", "cscript.exe", "node.exe", "mshta.exe",
+}
+
 
 # ---------------------------------------------------------------------------
 # 설정 파일(config.json)로 설정 바꾸기
@@ -140,6 +169,7 @@ CONFIG_KEYS = {
     "ent_min_files": "ENT_MIN_FILES",
     "ent_max_files": "ENT_MAX_FILES",
     "log_monitor": "LOG_MONITOR",
+    "block_dry_run": "BLOCK_DRY_RUN",
 }
 
 

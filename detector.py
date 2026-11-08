@@ -18,15 +18,19 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진 (실행 파일)
   signals.py  행위 신호 계산 (점수 함수들)
   culprit.py  범인 프로세스 찾기 (Sysmon 이벤트 로그를 읽어 감시 폴더 파일을 건드린 프로세스 식별)
   detector.py 이 파일: 파일 이벤트를 받아 신호를 모으고, 점수를 합산하고, 경보를 낸다
+  blocker.py  공격 프로세스 종료 + 재실행 방지
+  backup.py / recover.py / verify.py  시작 시 백업, 차단 후 복원, 피해 0 검증
+
+경보 이후의 흐름: 경보 → 차단(blocker) → 복원(recover) → 검증(verify)
 
 역할 분담:
   detector.py = 판단 (무슨 일이 일어났나 + 누가 하고 있나)
   blocker.py  = 실행 (넘겨받은 프로세스를 멈추고 종료)
 
-다음: 차단(blocker.py), 복구(recover.py)
 """
 
 import argparse
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -36,8 +40,11 @@ from watchdog.observers import Observer
 
 import config as cfg
 from backup import create_snapshot
+from blocker import Blocker
 from culprit import CulpritFinder
 from logger import log_event
+from recover import restore_all
+from verify import verify
 from signals import (burst_score, entropy_score, ext_score, file_entropy,
                      find_note_evidence, is_entropy_jump, is_temp, prune,
                      total_risk)
@@ -87,6 +94,22 @@ class RansomEventHandler(FileSystemEventHandler):
         self.canary_hits = deque()
         self.last_score = 0     # 직전 위험 점수 (점수가 바뀔 때만 기록하려고)
         self.alerted = False    # 이미 경보를 냈는지 (같은 공격에 경보를 반복하지 않게)
+        # 복원 중에는 이벤트를 무시한다. 복원도 파일을 대량으로 바꾸고 미끼 파일까지 되돌리므로,
+        # 무시하지 않으면 "복원 작업"을 "공격"으로 오인해 경보를 또 낸다.
+        self.paused = False
+
+    def dispatch(self, event):
+        # watchdog 이 on_created 등을 부르기 전에 거치는 입구. 여기서 한 번에 거른다.
+        if self.paused:
+            return
+        super().dispatch(event)
+
+    def reset(self):
+        """복원이 끝난 뒤 공격 때 쌓인 기록을 비우고, 다음 공격을 처음부터 다시 판단한다."""
+        for records in (self.recent, self.ext_changes, self.entropy_jumps, self.canary_hits):
+            records.clear()
+        self.last_score = 0
+        self.alerted = False
 
     def on_created(self, event):
         if not event.is_directory:
@@ -309,6 +332,48 @@ class RansomEventHandler(FileSystemEventHandler):
 
 
 # ---------------------------------------------------------------------------
+# 경보 이후의 대응: 차단 → 복원 → 검증
+# ---------------------------------------------------------------------------
+def make_responder(blocker, get_handler):
+    """
+    경보가 뜨면 부를 함수를 만들어 돌려준다.
+
+    왜 별도 스레드에서 처리하나?
+      on_alert 는 watchdog 의 이벤트 처리 흐름 안에서 불린다. 거기서 복원까지 다 하면
+      그동안 이벤트 처리가 멈춰 있다가, 복원이 끝난 뒤에 "복원 때 생긴 이벤트"가 한꺼번에
+      들어와 공격으로 오인된다. 대응을 따로 돌리면 이벤트 처리는 계속되고,
+      복원 중 이벤트는 paused 로 바로 버려진다.
+
+    왜 차단에 성공했을 때만 복원하나?
+      공격 프로세스가 살아 있는데 복원하면, 되돌린 파일을 곧바로 다시 암호화당한다.
+      그래서 차단 실패 시에는 복원을 미루고, 사람이 확인한 뒤 recover.py 를 실행하게 한다.
+    """
+    def respond(culprit, score):
+        if not blocker.block(culprit, score):
+            if not blocker.dry_run:
+                print("  [대응] 차단하지 못해 자동 복원을 보류합니다. 확인 후 python recover.py 실행")
+            return
+        print("  [대응] 공격 프로세스 종료 → 백업에서 복원합니다")
+        handler = get_handler()
+        handler.paused = True
+        try:
+            restored = restore_all(reason=f"차단 후 자동 복원 (위험 점수 {score})")
+            result = verify()
+            print(f"  [대응] {restored}개 복원 / " + result["reason"])
+            # 복원으로 생긴 파일 이벤트가 watchdog 을 거쳐 도착할 때까지 잠깐 기다렸다가 버린다
+            time.sleep(1.0)
+        finally:
+            handler.reset()
+            handler.paused = False
+
+    def on_alert(culprit, score):
+        threading.Thread(target=respond, args=(culprit, score), daemon=True,
+                         name="Responder").start()
+
+    return on_alert
+
+
+# ---------------------------------------------------------------------------
 # 실행부
 # ---------------------------------------------------------------------------
 def parse_args():
@@ -322,6 +387,8 @@ def parse_args():
                         help="최근 몇 초를 볼지 (기본 10)")
     parser.add_argument("--quiet", action="store_true",
                         help="파일 이벤트 하나하나(monitor)를 화면·로그에 남기지 않음")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="연습 모드: 공격 프로세스를 죽이지 않고 '죽였을 대상'만 기록")
     return parser.parse_args()
 
 
@@ -348,6 +415,8 @@ def main():
         cfg.WINDOW_SECONDS = args.window
     if args.quiet:
         cfg.LOG_MONITOR = False
+    if args.dry_run:
+        cfg.BLOCK_DRY_RUN = True
 
     if not cfg.WATCH_DIR.exists():
         print(f"감시 폴더가 없습니다: {cfg.WATCH_DIR}")
@@ -364,7 +433,12 @@ def main():
     observer = Observer(timeout=cfg.OBSERVER_TIMEOUT)
     # recursive=True: test_files 안의 하위 폴더까지 감시.
     # 감시 범위는 WATCH_DIR 하나로 고정 — 다른 폴더는 절대 보지 않는다.
-    observer.schedule(RansomEventHandler(), str(cfg.WATCH_DIR), recursive=True)
+    # 차단 모듈 준비: 재실행 감시를 먼저 켜 두고, 경보가 뜨면 차단 → 복원 → 검증이 이어지게 연결
+    blocker = Blocker()
+    blocker.start_guard()
+    handler = RansomEventHandler()
+    handler.on_alert = make_responder(blocker, lambda: handler)
+    observer.schedule(handler, str(cfg.WATCH_DIR), recursive=True)
     observer.start()
 
     config_name = config_used.name if config_used else "없음(코드 기본값)"
@@ -386,6 +460,7 @@ def main():
     except KeyboardInterrupt:
         print("\n[감시 종료]")
     finally:
+        blocker.stop_guard()
         observer.stop()
         observer.join()
 
