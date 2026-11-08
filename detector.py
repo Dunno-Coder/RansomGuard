@@ -5,10 +5,11 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진
   1단계: ./test_files/ 폴더 감시 → 파일 이벤트 출력·기록
   2단계: "변경 급증" 신호 + 위험 점수 합산 뼈대
   3단계: "확장자 일괄 변경" 신호
-  4단계: "엔트로피 급증" 신호                     ← 지금
+  4단계: "엔트로피 급증" 신호
+  5단계: 랜섬노트 감지 (점수 없이 증거로만 기록)   ← 지금
 
 앞으로 얹을 것 (2단계에서 만든 점수 틀에 끼워 넣는다):
-  미끼 파일 변경, 랜섬노트 생성
+  미끼 파일 변경
 """
 
 import json
@@ -54,14 +55,29 @@ ENTROPY_HIGH = 7.0            # 이 값 이상이면 "무작위에 가까운 내
 ENT_MIN_FILES = 1             # 급증한 파일이 1개 이하 → 0점
 ENT_MAX_FILES = 5             # 5개면 최고점
 
+# 랜섬노트 감지 기준 (점수 없음, 증거 기록용)
+NOTE_EXTS = {".txt", ".html", ".htm", ".hta"}   # 노트로 자주 쓰이는 형식
+NOTE_MAX_BYTES = 64 * 1024                      # 노트는 보통 작다. 큰 파일은 안 읽는다
+NOTE_NAME_KEYWORDS = ["readme", "read_me", "decrypt", "restore", "recover",
+                      "ransom", "how_to", "복구", "복호화"]
+NOTE_CONTENT_KEYWORDS = ["bitcoin", "btc", "wallet", "decrypt", "encrypted",
+                         "payment", "ransom", "비트코인", "암호화", "복호화", "복구"]
+NOTE_MIN_CONTENT_HITS = 2   # 내용 키워드가 2개 이상 나와야 의심 (단어 하나는 우연일 수 있음)
+
 # 신호별 가중치(최고점). 모든 신호를 더한 뒤 100으로 자른다.
 # 공격자가 쉽게 피할 수 있는 신호(확장자)는 낮게, 피할 수 없는 신호(엔트로피)는
 # 높게 준다. 어떤 신호도 혼자서는 임계값(80)에 닿지 못한다 (미끼 파일 제외 예정).
 WEIGHTS = {
     "burst": 30,   # 변경 급증
     "ext": 20,     # 확장자 일괄 변경
-    "entropy": 35, # 엔트로피 급증 (공격자가 피할 수 없는 흔적 → 가장 높게)
-    # "note": 20, "canary": 60  ← 다음 단계에서 추가
+    # 엔트로피 급증: 공격자가 피할 수 없는 흔적 → 가장 높게.
+    # 변경 급증(30)과 합치면 정확히 80 → 확장자를 안 바꾸는 랜섬웨어도
+    # 공격 "도중에" 경보가 뜬다. 엔트로피 혼자서는(50) 여전히 경보가 안 뜬다.
+    "entropy": 50,
+    # "canary": 60  ← 다음 단계에서 추가
+    #
+    # 랜섬노트는 점수에 넣지 않는다. 공격이 끝난 뒤 1개만 남길 수 있어서
+    # 실시간 차단(kill) 판단에는 쓸 수 없기 때문. 대신 증거로만 기록한다.
 }
 
 
@@ -196,6 +212,32 @@ def entropy_score(jumps):
     return round(WEIGHTS["entropy"] * min(ratio, 1.0)), n
 
 
+def find_note_evidence(path):
+    """
+    새로 생긴 파일이 랜섬노트처럼 보이는지 확인한다.
+    반환값: (이름에서 찾은 키워드 목록, 내용에서 찾은 키워드 목록) — 해당 없으면 None
+
+    왜 이름과 내용을 둘 다 보나?
+      이름은 공격자가 아무렇게나 지을 수 있지만, 내용은 피해자가 읽고 돈을
+      보내야 하므로 "암호화·비트코인·복구" 같은 단어를 피하기 어렵다.
+    """
+    p = Path(path)
+    if p.suffix.lower() not in NOTE_EXTS:
+        return None
+    try:
+        if p.stat().st_size > NOTE_MAX_BYTES:
+            return None
+        text = p.read_bytes().decode("utf-8", errors="ignore").lower()
+    except OSError:
+        return None
+    name = p.name.lower()
+    name_hits = [k for k in NOTE_NAME_KEYWORDS if k in name]
+    content_hits = [k for k in NOTE_CONTENT_KEYWORDS if k in text]
+    if name_hits or len(content_hits) >= NOTE_MIN_CONTENT_HITS:
+        return name_hits, content_hits
+    return None
+
+
 def prune(records, now):
     """기록장에서 윈도우(WINDOW_SECONDS)보다 오래된 기록을 앞에서부터 버린다."""
     while records and now - records[0][0] > WINDOW_SECONDS:
@@ -233,11 +275,16 @@ class RansomEventHandler(FileSystemEventHandler):
         # 기준선(baseline): 감시 시작 시점의 파일별 엔트로피.
         # "높은가"가 아니라 "평소보다 급격히 높아졌는가"를 보기 위해 필요하다.
         self.baseline = {}
+        # 감시 시작 때 이미 있던 파일들. 랜섬노트는 "새로 생긴" 파일만 검사한다.
+        self.initial_files = set()
         for p in WATCH_DIR.rglob("*"):
             if p.is_file():
+                self.initial_files.add(p.name)
                 e = file_entropy(p)
                 if e is not None:
                     self.baseline[p.name] = e
+        # 이미 기록한 랜섬노트 (같은 노트를 여러 번 기록하지 않게)
+        self.notes_found = set()
         self.last_score = 0     # 직전 위험 점수 (점수가 바뀔 때만 기록하려고)
         self.alerted = False    # 이미 경보를 냈는지 (같은 공격에 경보를 반복하지 않게)
 
@@ -337,7 +384,30 @@ class RansomEventHandler(FileSystemEventHandler):
         log_event("monitor", file=name, reason=f"파일 {kind}")
         if kind in ("생성", "수정"):
             self._check_entropy(path)
+            self._check_ransom_note(path)
         self._analyze(name)
+
+    def _check_ransom_note(self, path):
+        """
+        새로 생긴 파일이 랜섬노트처럼 보이면 증거로 기록한다. 점수에는 넣지 않는다.
+
+        왜 "생성"뿐 아니라 "수정"에서도 보나?
+          파일이 막 생긴 순간에는 아직 내용이 비어 있을 수 있다. 내용이 써진
+          직후의 "수정" 이벤트에서 다시 확인해야 내용 키워드를 찾을 수 있다.
+        """
+        name = Path(path).name
+        if name in self.initial_files or name in self.notes_found:
+            return
+        evidence = find_note_evidence(path)
+        if evidence is None:
+            return
+        self.notes_found.add(name)
+        name_hits, content_hits = evidence
+        reason = (f"랜섬노트 의심 파일 발견 (이름 키워드: {name_hits or '없음'}, "
+                  f"내용 키워드: {content_hits or '없음'}) — 증거 기록, 점수 미반영")
+        print(f"  📝 {reason}")
+        # risk_score 는 지금 점수를 그대로 적는다 (노트가 점수를 올리지는 않는다)
+        log_event("detect", file=name, risk_score=self.last_score, reason=reason)
 
     def _analyze(self, name):
         """이벤트 하나가 들어올 때마다 신호를 다시 계산하고 점수를 매긴다."""
