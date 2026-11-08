@@ -4,13 +4,15 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진
 지금까지 만든 것:
   1단계: ./test_files/ 폴더 감시 → 파일 이벤트 출력·기록
   2단계: "변경 급증" 신호 + 위험 점수 합산 뼈대
-  3단계: "확장자 일괄 변경" 신호                   ← 지금
+  3단계: "확장자 일괄 변경" 신호
+  4단계: "엔트로피 급증" 신호                     ← 지금
 
 앞으로 얹을 것 (2단계에서 만든 점수 틀에 끼워 넣는다):
-  엔트로피 급증, 미끼 파일 변경, 랜섬노트 생성
+  미끼 파일 변경, 랜섬노트 생성
 """
 
 import json
+import math
 import time
 from collections import deque
 from datetime import datetime
@@ -45,13 +47,21 @@ KNOWN_EXT_MAX_FILES = 3   # 알려진 랜섬웨어 확장자: 3개만 돼도 최
 # 목록에 없는 확장자라도 일괄로 바뀌면 점수를 받는다 (행위 기반의 핵심).
 KNOWN_RANSOM_EXTS = {".locked", ".encrypted", ".crypt", ".enc"}
 
+# 엔트로피 급증 신호의 기준
+ENTROPY_SAMPLE_BYTES = 4096   # 파일 앞부분 4KB만 읽는다 (빠르게 판단하기 위해)
+ENTROPY_MIN_BYTES = 512       # 이보다 작은 파일은 판단하지 않는다 (표본이 너무 적음)
+ENTROPY_HIGH = 7.0            # 이 값 이상이면 "무작위에 가까운 내용"으로 본다 (최대 8)
+ENT_MIN_FILES = 1             # 급증한 파일이 1개 이하 → 0점
+ENT_MAX_FILES = 5             # 5개면 최고점
+
 # 신호별 가중치(최고점). 모든 신호를 더한 뒤 100으로 자른다.
 # 공격자가 쉽게 피할 수 있는 신호(확장자)는 낮게, 피할 수 없는 신호(엔트로피)는
 # 높게 준다. 어떤 신호도 혼자서는 임계값(80)에 닿지 못한다 (미끼 파일 제외 예정).
 WEIGHTS = {
     "burst": 30,   # 변경 급증
     "ext": 20,     # 확장자 일괄 변경
-    # "entropy": 35, "note": 20, "canary": 60  ← 다음 단계에서 추가
+    "entropy": 35, # 엔트로피 급증 (공격자가 피할 수 없는 흔적 → 가장 높게)
+    # "note": 20, "canary": 60  ← 다음 단계에서 추가
 }
 
 
@@ -140,6 +150,52 @@ def ext_score(ext_changes):
     return round(WEIGHTS["ext"] * min(ratio, 1.0)), top_ext, n
 
 
+def shannon_entropy(data):
+    """
+    섀넌 엔트로피: 데이터가 얼마나 "예측하기 어려운지"를 0~8 사이 숫자로 나타낸다.
+    (1바이트는 256가지 값 → 모든 값이 고르게 나오면 최대 log2(256) = 8)
+
+    - 사람이 쓴 글: 자주 쓰는 글자가 정해져 있어 예측이 쉽다 → 대략 4~5
+    - 암호화·무작위 데이터: 모든 바이트가 고르게 나온다 → 8에 가까움
+
+    계산: 각 바이트 값이 나온 비율 p 에 대해 -Σ p·log2(p)
+    """
+    if not data:
+        return 0.0
+    counts = [0] * 256
+    for b in data:
+        counts[b] += 1
+    total = len(data)
+    return -sum((c / total) * math.log2(c / total) for c in counts if c)
+
+
+def file_entropy(path):
+    """
+    파일 앞부분을 읽어 엔트로피를 잰다. 판단할 수 없으면 None.
+
+    왜 앞부분만? 암호화는 파일 전체를 바꾸므로 앞 4KB만 봐도 충분하고,
+    큰 파일을 통째로 읽으면 탐지가 느려진다.
+    """
+    try:
+        with open(path, "rb") as f:
+            data = f.read(ENTROPY_SAMPLE_BYTES)
+    except OSError:
+        # 다른 프로그램이 쓰는 중이라 잠겨 있거나, 그새 지워진 경우
+        return None
+    if len(data) < ENTROPY_MIN_BYTES:
+        return None
+    return shannon_entropy(data)
+
+
+def entropy_score(jumps):
+    """엔트로피가 급증한 "서로 다른 파일 수"로 점수를 매긴다."""
+    n = len({original for _, original in jumps})
+    if n <= ENT_MIN_FILES:
+        return 0, n
+    ratio = (n - ENT_MIN_FILES) / (ENT_MAX_FILES - ENT_MIN_FILES)
+    return round(WEIGHTS["entropy"] * min(ratio, 1.0)), n
+
+
 def prune(records, now):
     """기록장에서 윈도우(WINDOW_SECONDS)보다 오래된 기록을 앞에서부터 버린다."""
     while records and now - records[0][0] > WINDOW_SECONDS:
@@ -172,6 +228,16 @@ class RansomEventHandler(FileSystemEventHandler):
         self.recent = deque()
         # 확장자 변경 기록장: (시각, 원래 파일명, 새 확장자)
         self.ext_changes = deque()
+        # 엔트로피 급증 기록장: (시각, 원래 파일명)
+        self.entropy_jumps = deque()
+        # 기준선(baseline): 감시 시작 시점의 파일별 엔트로피.
+        # "높은가"가 아니라 "평소보다 급격히 높아졌는가"를 보기 위해 필요하다.
+        self.baseline = {}
+        for p in WATCH_DIR.rglob("*"):
+            if p.is_file():
+                e = file_entropy(p)
+                if e is not None:
+                    self.baseline[p.name] = e
         self.last_score = 0     # 직전 위험 점수 (점수가 바뀔 때만 기록하려고)
         self.alerted = False    # 이미 경보를 냈는지 (같은 공격에 경보를 반복하지 않게)
 
@@ -203,9 +269,48 @@ class RansomEventHandler(FileSystemEventHandler):
         if old_ext != new_ext and not (is_temp(src) or is_temp(dest)):
             self.ext_changes.append((time.time(), src, new_ext))
 
+        # 이름이 바뀐 파일의 내용도 확인한다 (기준선은 원래 이름으로 찾는다)
+        self._check_entropy(event.dest_path, original=src)
+
         # 바뀌기 전 이름으로 센다. 원래 있던 파일 하나가 공격당한 것이므로,
         # 수정 후 이름 변경을 당해도 같은 파일로 한 번만 세어진다.
         self._analyze(src)
+
+    def _check_entropy(self, path, original=None):
+        """
+        파일 내용의 엔트로피가 "낮음 → 높음"으로 뛰었는지 확인한다.
+
+        왜 기준선과 비교하나?
+          zip·jpg 같은 압축 파일은 원래부터 엔트로피가 높다. "높은 파일"을 모두
+          잡으면 사진 폴더만 열어도 오탐이 난다. 원래 낮던 파일이 갑자기 높아진
+          경우만 세면 이런 오탐을 피할 수 있다.
+        """
+        name = Path(path).name
+        if is_temp(name):
+            return
+        # 기준선 찾기: 같은 이름 → 없으면 원래 이름(이름 변경) →
+        # 없으면 마지막 확장자를 뗀 이름("메모.txt.locked" → "메모.txt")
+        original = original or name
+        before = self.baseline.get(original)
+        if before is None:
+            original = Path(name).stem
+            before = self.baseline.get(original)
+        after = file_entropy(path)
+        if after is None:
+            return
+        if before is None:
+            # 비교할 기준이 없는 새 파일(다운로드한 zip 등)은 세지 않는다.
+            # 대신 기준선에 등록해서 다음 변경부터 비교한다.
+            self.baseline[name] = after
+            return
+        if before < ENTROPY_HIGH <= after:
+            # 같은 파일에 수정 이벤트가 여러 번 와도 화면에는 한 번만 알린다
+            if original not in {o for _, o in self.entropy_jumps}:
+                print(f"  ↳ 엔트로피 급증: {original} {before:.1f} → {after:.1f}")
+            self.entropy_jumps.append((time.time(), original))
+        elif after < ENTROPY_HIGH:
+            # 정상적인 수정이면 기준선을 새 값으로 갱신한다
+            self.baseline[original] = after
 
     def _check_new_copy(self, name):
         """
@@ -230,6 +335,8 @@ class RansomEventHandler(FileSystemEventHandler):
         name = Path(path).name
         print(f"[{kind}] {name}")
         log_event("monitor", file=name, reason=f"파일 {kind}")
+        if kind in ("생성", "수정"):
+            self._check_entropy(path)
         self._analyze(name)
 
     def _analyze(self, name):
@@ -240,16 +347,19 @@ class RansomEventHandler(FileSystemEventHandler):
         # 윈도우 밖으로 밀려난(WINDOW_SECONDS 보다 오래된) 기록은 버린다.
         prune(self.recent, now)
         prune(self.ext_changes, now)
+        prune(self.entropy_jumps, now)
 
         # 이벤트 "개수"가 아니라 "서로 다른 파일 수"를 센다.
         # Windows 는 파일 하나를 저장할 때도 생성·수정 이벤트를 여러 번 보내므로,
         # 이벤트 개수로 세면 실제보다 부풀려진다. set 은 중복을 자동으로 없앤다.
         distinct = len({fname for _, fname in self.recent})
         ext_points, top_ext, ext_files = ext_score(self.ext_changes)
+        ent_points, ent_files = entropy_score(self.entropy_jumps)
 
         signals = {
             "burst": burst_score(distinct),
             "ext": ext_points,
+            "entropy": ent_points,
         }
         score = total_risk(signals)
 
@@ -261,6 +371,8 @@ class RansomEventHandler(FileSystemEventHandler):
                 parts.append(f"최근 {WINDOW_SECONDS}초간 파일 {distinct}개 변경 (변경 급증 +{signals['burst']})")
             if signals["ext"]:
                 parts.append(f"{ext_files}개 파일이 {top_ext} 로 일괄 변경 (확장자 +{signals['ext']})")
+            if signals["entropy"]:
+                parts.append(f"{ent_files}개 파일 내용이 무작위 데이터로 바뀜 (엔트로피 +{signals['entropy']})")
             reason = " / ".join(parts)
             print(f"  ↳ 위험 점수 {score} | {reason}")
             log_event("detect", file=name, risk_score=score, reason=reason)

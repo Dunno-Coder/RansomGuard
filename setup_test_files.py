@@ -32,14 +32,25 @@ DUMMY_FILES = {
 CANARY_NAME = "가짜_고객명단.xlsx"
 CANARY_CONTENT = "이 파일은 미끼 파일입니다. 실제 고객 정보가 아닙니다.\n"
 
+# 파일 하나의 최소 크기. 탐지 엔진의 엔트로피 신호는 512바이트보다 작은 파일은
+# 판단하지 않으므로(표본이 너무 적으면 값이 부정확함), 실제 업무 문서처럼
+# 몇 KB 정도가 되도록 내용을 반복해서 채운다.
+MIN_FILE_BYTES = 2048
+
+
+def fill(content):
+    """내용을 MIN_FILE_BYTES 이상이 될 때까지 반복한다."""
+    repeat = MIN_FILE_BYTES // len(content.encode("utf-8")) + 1
+    return content * repeat
+
 
 def main():
     TEST_DIR.mkdir(exist_ok=True)
 
     for name, content in DUMMY_FILES.items():
-        (TEST_DIR / name).write_text(content, encoding="utf-8")
+        (TEST_DIR / name).write_text(fill(content), encoding="utf-8")
 
-    (TEST_DIR / CANARY_NAME).write_text(CANARY_CONTENT, encoding="utf-8")
+    (TEST_DIR / CANARY_NAME).write_text(fill(CANARY_CONTENT), encoding="utf-8")
 
     print(f"[setup] {TEST_DIR} 에 테스트 파일 {len(DUMMY_FILES) + 1}개를 만들었습니다.")
 
