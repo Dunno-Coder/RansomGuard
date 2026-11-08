@@ -6,10 +6,10 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진
   2단계: "변경 급증" 신호 + 위험 점수 합산 뼈대
   3단계: "확장자 일괄 변경" 신호
   4단계: "엔트로피 급증" 신호
-  5단계: 랜섬노트 감지 (점수 없이 증거로만 기록)   ← 지금
+  5단계: 랜섬노트 감지 (점수 없이 증거로만 기록)
+  6단계: "미끼 파일 변경" 신호                     ← 지금
 
-앞으로 얹을 것 (2단계에서 만든 점수 틀에 끼워 넣는다):
-  미끼 파일 변경
+다음: 차단(blocker.py), 복구(recover.py)
 """
 
 import json
@@ -21,6 +21,10 @@ from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
+
+# 미끼 파일 이름은 더미 파일을 만드는 쪽과 반드시 같아야 한다.
+# 두 곳에 따로 적으면 한쪽만 고쳤을 때 미끼 감시가 조용히 망가지므로, 한 곳에서 가져온다.
+from setup_test_files import CANARY_NAME
 
 # ---------------------------------------------------------------------------
 # 설정값
@@ -74,7 +78,10 @@ WEIGHTS = {
     # 변경 급증(30)과 합치면 정확히 80 → 확장자를 안 바꾸는 랜섬웨어도
     # 공격 "도중에" 경보가 뜬다. 엔트로피 혼자서는(50) 여전히 경보가 안 뜬다.
     "entropy": 50,
-    # "canary": 60  ← 다음 단계에서 추가
+    # 미끼 파일 변경: 정상이라면 아무도 건드리지 않는 파일 → 거의 확실한 신호.
+    # 그래도 혼자서는(60) 경보를 내지 않는다. 동기화 프로그램이나 직원의 실수로
+    # 건드려질 수도 있기 때문. 다른 신호가 조금만 붙어도 바로 80을 넘는다.
+    "canary": 60,
     #
     # 랜섬노트는 점수에 넣지 않는다. 공격이 끝난 뒤 1개만 남길 수 있어서
     # 실시간 차단(kill) 판단에는 쓸 수 없기 때문. 대신 증거로만 기록한다.
@@ -285,6 +292,8 @@ class RansomEventHandler(FileSystemEventHandler):
                     self.baseline[p.name] = e
         # 이미 기록한 랜섬노트 (같은 노트를 여러 번 기록하지 않게)
         self.notes_found = set()
+        # 미끼 파일이 건드려진 기록장: (시각, 무슨 일이 있었나)
+        self.canary_hits = deque()
         self.last_score = 0     # 직전 위험 점수 (점수가 바뀔 때만 기록하려고)
         self.alerted = False    # 이미 경보를 냈는지 (같은 공격에 경보를 반복하지 않게)
 
@@ -318,6 +327,7 @@ class RansomEventHandler(FileSystemEventHandler):
 
         # 이름이 바뀐 파일의 내용도 확인한다 (기준선은 원래 이름으로 찾는다)
         self._check_entropy(event.dest_path, original=src)
+        self._check_canary(src, f"이름 변경 → {dest}")
 
         # 바뀌기 전 이름으로 센다. 원래 있던 파일 하나가 공격당한 것이므로,
         # 수정 후 이름 변경을 당해도 같은 파일로 한 번만 세어진다.
@@ -385,7 +395,31 @@ class RansomEventHandler(FileSystemEventHandler):
         if kind in ("생성", "수정"):
             self._check_entropy(path)
             self._check_ransom_note(path)
+        if kind in ("수정", "삭제"):
+            self._check_canary(name, kind)
         self._analyze(name)
+
+    def _check_canary(self, name, what):
+        """
+        미끼 파일이 수정·삭제·이름 변경되었는지 확인한다.
+
+        왜 미끼 파일을 쓰나?
+          다른 신호는 "정상 작업과 얼마나 다른가"를 추정하지만, 미끼 파일은
+          정상이라면 건드릴 이유가 아예 없다. 그래서 오탐이 거의 없는 신호다.
+          랜섬웨어는 어떤 파일이 미끼인지 모르고 폴더 안의 파일을 닥치는 대로
+          암호화하므로, 미끼를 피해 가기 어렵다.
+
+        한계: 미끼 파일을 "읽기만" 하는 건 watchdog 이 알려주지 않는다.
+              (내용을 바꾸는 랜섬웨어는 반드시 수정 이벤트를 남기므로 문제없다)
+        """
+        if name != CANARY_NAME:
+            return
+        first = not self.canary_hits
+        self.canary_hits.append((time.time(), what))
+        if first:
+            reason = f"미끼 파일 {what} — 정상 작업에서는 건드리지 않는 파일"
+            print(f"  🪤 {reason}")
+            log_event("canary", file=name, risk_score=WEIGHTS["canary"], reason=reason)
 
     def _check_ransom_note(self, path):
         """
@@ -418,6 +452,7 @@ class RansomEventHandler(FileSystemEventHandler):
         prune(self.recent, now)
         prune(self.ext_changes, now)
         prune(self.entropy_jumps, now)
+        prune(self.canary_hits, now)
 
         # 이벤트 "개수"가 아니라 "서로 다른 파일 수"를 센다.
         # Windows 는 파일 하나를 저장할 때도 생성·수정 이벤트를 여러 번 보내므로,
@@ -430,6 +465,8 @@ class RansomEventHandler(FileSystemEventHandler):
             "burst": burst_score(distinct),
             "ext": ext_points,
             "entropy": ent_points,
+            # 미끼 파일은 개수가 아니라 "건드려졌느냐"만 본다 → 윈도우 안에 있으면 최고점
+            "canary": WEIGHTS["canary"] if self.canary_hits else 0,
         }
         score = total_risk(signals)
 
@@ -443,6 +480,8 @@ class RansomEventHandler(FileSystemEventHandler):
                 parts.append(f"{ext_files}개 파일이 {top_ext} 로 일괄 변경 (확장자 +{signals['ext']})")
             if signals["entropy"]:
                 parts.append(f"{ent_files}개 파일 내용이 무작위 데이터로 바뀜 (엔트로피 +{signals['entropy']})")
+            if signals["canary"]:
+                parts.append(f"미끼 파일 {CANARY_NAME} 변경 (미끼 +{signals['canary']})")
             reason = " / ".join(parts)
             print(f"  ↳ 위험 점수 {score} | {reason}")
             log_event("detect", file=name, risk_score=score, reason=reason)
