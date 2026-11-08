@@ -80,7 +80,7 @@ class RansomEventHandler(FileSystemEventHandler):
                     self.baseline[p.name] = e
         # 이미 기록한 랜섬노트 (같은 노트를 여러 번 기록하지 않게)
         self.notes_found = set()
-        # 미끼 파일이 건드려진 기록장: (시각, 무슨 일이 있었나)
+        # 미끼 파일이 건드려진 기록장: (시각, 미끼 파일 이름, 무슨 일이 있었나)
         self.canary_hits = deque()
         self.last_score = 0     # 직전 위험 점수 (점수가 바뀔 때만 기록하려고)
         self.alerted = False    # 이미 경보를 냈는지 (같은 공격에 경보를 반복하지 않게)
@@ -203,10 +203,11 @@ class RansomEventHandler(FileSystemEventHandler):
         한계: 미끼 파일을 "읽기만" 하는 건 watchdog 이 알려주지 않는다.
               (내용을 바꾸는 랜섬웨어는 반드시 수정 이벤트를 남기므로 문제없다)
         """
-        if name != cfg.CANARY_NAME:
+        if name not in cfg.CANARY_NAMES:
             return
-        first = not self.canary_hits
-        self.canary_hits.append((time.time(), what))
+        # 같은 미끼에 이벤트가 여러 번 와도 기록은 한 번만 (미끼마다 따로 기록)
+        first = name not in {n for _, n, _ in self.canary_hits}
+        self.canary_hits.append((time.time(), name, what))
         if first:
             reason = f"미끼 파일 {what} — 정상 작업에서는 건드리지 않는 파일"
             print(f"  [미끼] {reason}")
@@ -276,7 +277,8 @@ class RansomEventHandler(FileSystemEventHandler):
             if signals["entropy"]:
                 parts.append(f"{ent_files}개 파일 내용이 무작위 데이터로 바뀜 (엔트로피 +{signals['entropy']})")
             if signals["canary"]:
-                parts.append(f"미끼 파일 {cfg.CANARY_NAME} 변경 (미끼 +{signals['canary']})")
+                hit = ", ".join(sorted({n for _, n, _ in self.canary_hits}))
+                parts.append(f"미끼 파일 {hit} 변경 (미끼 +{signals['canary']})")
             reason = " / ".join(parts)
             print(f"  ↳ 위험 점수 {score} | {reason}")
             log_event("detect", file=name, risk_score=score, reason=reason)

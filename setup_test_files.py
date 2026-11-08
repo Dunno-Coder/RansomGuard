@@ -24,8 +24,6 @@ BASE_DIR = Path(__file__).resolve().parent
 TEST_DIR = BASE_DIR / "test_files"
 
 # 기본 더미 파일 개수.
-# 파일이 너무 적으면 탐지되는 순간 이미 대부분이 당한 뒤라 "피해 규모"를 잴 수 없고,
-# 변경 급증 신호(20개면 최고점)도 제대로 시험할 수 없다.
 DEFAULT_COUNT = 100
 
 # 평범한 업무 문서처럼 보이는 문서 종류 (이름 접두어, 내용).
@@ -38,16 +36,12 @@ TEMPLATES = [
     ("프로젝트_계획", "프로젝트 계획서 {n}\n1단계: 요구사항 분석\n2단계: 설계\n"),
 ]
 
-# 미끼(canary) 파일: 사람은 평소에 절대 열거나 고치지 않는 파일.
-# 이름만 그럴듯하게 붙여서 랜섬웨어가 "중요한 파일"이라고 착각하게 만든다.
-# (실제 엑셀 형식이 아니라 텍스트지만, 감시 목적에는 이름만 있으면 충분하다)
-# 더미 파일 개수와 상관없이 항상 1개만 둔다.
-CANARY_NAME = "가짜_고객명단.xlsx"
+# 미끼 파일 2개: 이름순으로 맨 앞과 맨 뒤에 오게 한다 (랜섬웨어가 어느 방향으로 훑어도 일찍 걸리게).
+# "!"는 모든 이름보다 앞, "힣"(한글 마지막 글자)은 한글 이름보다 뒤에 온다. ("zzz"는 한글보다 앞이라 안 됨)
+# "~"로 시작하면 안 된다: 탐지 엔진이 "~"로 시작하는 파일을 워드 임시 파일로 보고 무시한다.
+CANARY_NAMES = ["!000_가짜_고객명단.xlsx", "힣_가짜_급여대장.xlsx"]
 CANARY_CONTENT = "이 파일은 미끼 파일입니다. 실제 고객 정보가 아닙니다.\n"
 
-# 파일 하나의 최소 크기. 탐지 엔진의 엔트로피 신호는 512바이트보다 작은 파일은
-# 판단하지 않으므로(표본이 너무 적으면 값이 부정확함), 실제 업무 문서처럼
-# 몇 KB 정도가 되도록 내용을 반복해서 채운다.
 MIN_FILE_BYTES = 2048
 
 
@@ -72,9 +66,10 @@ def main(count=DEFAULT_COUNT):
         name = f"{prefix}_{i:0{width}}.txt"
         (TEST_DIR / name).write_text(fill(content.format(n=i)), encoding="utf-8")
 
-    (TEST_DIR / CANARY_NAME).write_text(fill(CANARY_CONTENT), encoding="utf-8")
+    for name in CANARY_NAMES:
+        (TEST_DIR / name).write_text(fill(CANARY_CONTENT), encoding="utf-8")
 
-    print(f"[setup] {TEST_DIR} 에 더미 파일 {count}개 + 미끼 파일 1개를 만들었습니다.")
+    print(f"[setup] {TEST_DIR} 에 더미 파일 {count}개 + 미끼 파일 {len(CANARY_NAMES)}개를 만들었습니다.")
 
 
 if __name__ == "__main__":

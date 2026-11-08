@@ -17,7 +17,7 @@ from pathlib import Path
 
 # 미끼 파일 이름은 더미 파일을 만드는 쪽과 반드시 같아야 한다.
 # 두 곳에 따로 적으면 한쪽만 고쳤을 때 미끼 감시가 조용히 망가지므로, 한 곳에서 가져온다.
-from setup_test_files import CANARY_NAME  # noqa: F401  (다른 파일이 cfg.CANARY_NAME 으로 씀)
+from setup_test_files import CANARY_NAMES  # noqa: F401  (다른 파일이 cfg.CANARY_NAMES 로 씀)
 
 # ---------------------------------------------------------------------------
 # 경로

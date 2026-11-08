@@ -11,11 +11,47 @@ signals.py — 행위 신호 계산
   공통         prune(), total_risk()
 """
 
+import ctypes
 import math
+import os
 from collections import Counter
+from ctypes import wintypes
 from pathlib import Path
 
 import config as cfg
+
+
+# ---------------------------------------------------------------------------
+# 파일 읽기 (다른 프로그램을 방해하지 않게)
+# ---------------------------------------------------------------------------
+# Windows 는 파일을 열 때 "내가 열고 있는 동안 남이 무엇을 해도 되는지"를 정한다.
+# 파이썬 open() 은 남의 읽기·쓰기는 허용하지만 삭제·이름 변경은 허용하지 않고 연다.
+# 그래서 탐지 엔진이 엔트로피를 재는 짧은 순간에 다른 프로그램(워드 저장 등)의
+# 이름 변경이 PermissionError 로 막혔다. 탐지 엔진은 읽기만 하므로, 삭제·이름 변경까지
+# 모두 허용(FILE_SHARE_DELETE)해서 직접 연다.
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_ALL = 0x1 | 0x2 | 0x4      # 읽기 | 쓰기 | 삭제·이름 변경
+_OPEN_EXISTING = 3
+
+if os.name == "nt":
+    import msvcrt   # Windows 에만 있는 모듈 (Windows 파일 핸들 → 파이썬 파일로 바꿀 때 씀)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _CreateFileW = _kernel32.CreateFileW
+    _CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                             wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _CreateFileW.restype = wintypes.HANDLE
+    _INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+
+def open_shared(path):
+    """다른 프로그램의 쓰기·삭제·이름 변경을 막지 않고 파일을 읽기용으로 연다."""
+    if os.name != "nt":
+        return open(path, "rb")
+    handle = _CreateFileW(str(path), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING, 0, None)
+    if handle == _INVALID_HANDLE:
+        raise ctypes.WinError(ctypes.get_last_error())   # OSError 의 한 종류
+    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    return os.fdopen(fd, "rb")
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +144,7 @@ def file_entropy(path):
     큰 파일을 통째로 읽으면 탐지가 느려진다.
     """
     try:
-        with open(path, "rb") as f:
+        with open_shared(path) as f:
             data = f.read(cfg.ENTROPY_SAMPLE_BYTES)
     except OSError:
         # 다른 프로그램이 쓰는 중이라 잠겨 있거나, 그새 지워진 경우
@@ -156,7 +192,8 @@ def find_note_evidence(path):
     try:
         if p.stat().st_size > cfg.NOTE_MAX_BYTES:
             return None
-        text = p.read_bytes().decode("utf-8", errors="ignore").lower()
+        with open_shared(p) as f:
+            text = f.read().decode("utf-8", errors="ignore").lower()
     except OSError:
         return None
     name = p.name.lower()
