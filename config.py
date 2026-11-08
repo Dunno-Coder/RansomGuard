@@ -25,6 +25,10 @@ from setup_test_files import CANARY_NAMES  # noqa: F401  (다른 파일이 cfg.C
 BASE_DIR = Path(__file__).resolve().parent
 WATCH_DIR = BASE_DIR / "test_files"   # 감시 대상: 이 폴더 하나뿐
 LOG_FILE = BASE_DIR / "log.jsonl"     # 대시보드 팀원과 약속한 로그 파일
+# 백업 보관소: 감시 폴더(test_files) "바깥"에 둔다. 이유는 backup.py 맨 위 설명 참고.
+BACKUP_DIR = BASE_DIR / "backup_vault"
+SNAPSHOT_DIR = BACKUP_DIR / "snapshot"   # 마지막으로 성공한 백업본
+MANIFEST_FILE = BACKUP_DIR / "manifest.json"   # 백업 당시 각 파일의 SHA-256 (verify.py 가 기준으로 씀)
 
 # ---------------------------------------------------------------------------
 # 탐지 설정값 (기본값)

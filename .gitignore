@@ -3,3 +3,4 @@ log.jsonl
 test_files/
 .idea/
 .venv/
+backup_vault/

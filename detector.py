@@ -35,6 +35,7 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 import config as cfg
+from backup import create_snapshot
 from culprit import CulpritFinder
 from logger import log_event
 from signals import (burst_score, entropy_score, ext_score, file_entropy,
@@ -352,6 +353,12 @@ def main():
         print(f"감시 폴더가 없습니다: {cfg.WATCH_DIR}")
         print("먼저 'python setup_test_files.py' 를 실행하세요.")
         return
+
+    # 감시를 켜기 "전에" 백업부터 떠 둔다.
+    # 감시보다 먼저 해야 하는 이유: 백업이 있어야 나중에 복구(recover)가 가능하고,
+    # 백업하느라 파일을 읽는 동작이 탐지 엔진의 감시 이벤트에 섞이지도 않는다.
+    n = create_snapshot()
+    print(f"[백업] {cfg.WATCH_DIR.name}/ → {cfg.SNAPSHOT_DIR.relative_to(cfg.BASE_DIR)}/ ({n}개 파일)")
 
     # timeout 을 짧게 줘야 공격 중에도 이벤트가 바로 도착한다 (config.OBSERVER_TIMEOUT 설명 참고)
     observer = Observer(timeout=cfg.OBSERVER_TIMEOUT)
