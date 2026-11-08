@@ -48,14 +48,14 @@ def cmd_attack(args):
 
 
 def cmd_backup(args):
-    from ransomguard import backup, config as cfg
+    from ransomguard import backup, config as cfg, ui
     try:
         n = backup.create_snapshot()
     except backup.SuspiciousFolderError as exc:
-        print(f"[백업 거부] 보호 폴더가 이미 공격받은 흔적: {exc} → {exc.kept}")
-        print("시험 중이었다면 python main.py recover 로 복원하거나 python main.py setup 으로 새로 만드세요.")
+        ui.event("fail", "백업 거부", f"보호 폴더가 이미 공격받은 흔적: {exc}")
+        ui.note(f"{exc.kept} — 시험 중이었다면 python main.py recover 로 복원하거나 setup 으로 새로 만드세요.")
         return 1
-    print(f"[백업] {cfg.WATCH_DIR} → {cfg.SNAPSHOT_DIR} ({n}개 파일)")
+    ui.event("ok", "백업", f"{n}개 파일 → {cfg.SNAPSHOT_DIR.relative_to(cfg.BASE_DIR)}")
 
 
 def cmd_recover(args):
@@ -64,9 +64,10 @@ def cmd_recover(args):
 
 
 def cmd_verify(args):
+    from ransomguard import ui
     from ransomguard.verify import verify
     result = verify()
-    print(("[검증 통과] " if result["ok"] else "[검증 실패] ") + result["reason"])
+    ui.verify_result(result)
     return 0 if result["ok"] else 1
 
 
@@ -85,16 +86,14 @@ def cmd_check(args):
       시험 공격을 매번 돌려 보며 추측하는 대신, 어느 단계에서 막히는지 바로 보여 준다.
     """
     import os
-    from collections import Counter
     import psutil
-    from ransomguard import config as cfg
+    from ransomguard import ui
     from ransomguard.culprit import CulpritFinder
     from ransomguard.detector import is_admin
 
-    ok = True
     admin = is_admin()
-    print(f"1. 관리자 권한: {'예' if admin else '아니오 ← Sysmon 기록을 읽으려면 관리자 터미널에서 실행해야 합니다'}")
-    ok &= admin
+    ui.step(1, admin, "관리자 권한", "예" if admin else "아니오",
+            None if admin else "Sysmon 기록은 관리자만 읽을 수 있습니다. 관리자 터미널에서 다시 실행하세요.")
 
     service = None
     for name in ("Sysmon64", "Sysmon"):
@@ -103,20 +102,20 @@ def cmd_check(args):
             break
         except psutil.Error:
             pass
-    if service:
-        print(f"2. Sysmon 서비스: {service['name']} ({service['status']})")
-        ok &= service["status"] == "running"
-    else:
-        print("2. Sysmon 서비스: 없음 ← python main.py sysmon --exe <Sysmon64.exe 경로> 로 설치하세요")
+    if not service:
+        ui.step(2, False, "Sysmon 서비스", "없음",
+                "python main.py sysmon --exe <Sysmon64.exe 경로> 로 설치하세요.")
         return 1
+    running = service["status"] == "running"
+    ui.step(2, running, "Sysmon 서비스", f"{service['name']} ({service['status']})")
 
     finder = CulpritFinder()
     try:
         latest = finder._get_latest_record_id()
-        print(f"3. Sysmon 기록 읽기: 성공 (마지막 기록 번호 {latest})")
     except Exception as exc:
-        print(f"3. Sysmon 기록 읽기: 실패 ← {exc}")
+        ui.step(3, False, "Sysmon 기록 읽기", "실패", str(exc))
         return 1
+    ui.step(3, True, "Sysmon 기록 읽기", f"마지막 기록 번호 {latest}")
 
     minutes = args.minutes
     xpath = ("*[System[(EventID=11 or EventID=23 or EventID=26) and "
@@ -124,48 +123,52 @@ def cmd_check(args):
     try:
         records = [r for r in finder._query_events(xpath) if finder._is_target_file(r["target"])]
     except Exception as exc:
-        print(f"4. test_files 기록 해석: 실패 ← {exc}")
+        ui.step(4, False, "test_files 기록", "해석 실패", str(exc))
         return 1
-    print(f"4. 최근 {minutes}분 test_files 파일 기록: {len(records)}건")
+    ui.step(4, bool(records), "test_files 기록", f"최근 {minutes}분 {len(records)}건",
+            None if records else "기록이 없습니다. python main.py sysmon 으로 기록 규칙을 적용하세요.")
     if not records:
-        print("   ← 기록이 없습니다. python main.py sysmon 으로 기록 규칙을 적용하세요")
         return 1
 
     # 범인 찾기와 같은 기준(서로 다른 파일 수)으로 프로세스별 순위를 보여 준다
-    files = {}
-    images = {}
+    files, images = {}, {}
     for r in records:
         key = (r["pid"], r["process_guid"])
         files.setdefault(key, set()).add(os.path.normcase(r["target"]))
         images[key] = r["image"]
-    print("5. 파일을 가장 많이 건드린 프로세스 (범인 후보 순위):")
-    for (pid, guid), names in sorted(files.items(), key=lambda kv: -len(kv[1]))[:5]:
-        alive = "실행 중" if psutil.pid_exists(pid) else "종료됨"
-        print(f"   PID {pid:<6} 파일 {len(names):>3}개  {alive}  {images[(pid, guid)]}")
-    me = os.getpid()
-    print(f"   (참고: 지금 이 점검 프로그램의 PID 는 {me})")
-    print("→ 여기까지 나오면 범인 찾기에 필요한 기록은 정상입니다." if ok else
-          "→ 위에서 ← 표시된 문제를 먼저 해결하세요.")
+    ui.step(5, True, "범인 후보 순위", f"파일을 가장 많이 건드린 프로세스 (이 점검의 PID {os.getpid()})")
+    ui.table(["PID", "파일 수", "상태", "실행 파일"],
+             [[pid, len(names), "실행 중" if psutil.pid_exists(pid) else "종료됨", images[(pid, guid)]]
+              for (pid, guid), names in sorted(files.items(), key=lambda kv: -len(kv[1]))[:5]])
+    ok = admin and running
+    if ok:
+        ui.event("ok", "점검 완료", "범인 찾기에 필요한 기록이 정상입니다")
+    else:
+        ui.event("fail", "점검 완료", "위에서 '문제'로 표시된 단계를 먼저 해결하세요")
     return 0 if ok else 1
 
 
 def cmd_sysmon(args):
     """범인 찾기에 필요한 기록 규칙을 Sysmon 에 적용한다 (관리자 터미널에서)."""
-    from ransomguard import sysmon_setup
+    from ransomguard import sysmon_setup, ui
     from ransomguard.detector import is_admin
     if args.show:
-        print(sysmon_setup.build_rules())   # 적용하지 않고 규칙만 보여 준다
+        print(sysmon_setup.build_rules())   # 적용하지 않고 규칙만 보여 준다 (XML 그대로)
         return 0
     if not is_admin():
-        print("관리자 권한이 필요합니다. 관리자 터미널에서 다시 실행하세요.")
+        ui.error("관리자 권한이 필요합니다.", "관리자 터미널에서 다시 실행하세요.")
         return 1
     try:
         code = sysmon_setup.apply(args.exe)
     except FileNotFoundError as exc:
-        print(exc)
+        ui.error(str(exc))
         return 1
-    print("[Sysmon] 완료 — python main.py check 로 확인하세요." if code == 0 else
-          f"[Sysmon] 실패 (종료 코드 {code}) — 위 Sysmon 메시지를 확인하세요.")
+    if code == 0:
+        ui.event("ok", "Sysmon", "기록 규칙 적용 완료")
+        ui.note("python main.py check 로 확인하세요.")
+    else:
+        ui.event("fail", "Sysmon", f"실패 (종료 코드 {code})")
+        ui.note("위에 나온 Sysmon 메시지를 확인하세요.")
     return code
 
 
@@ -173,6 +176,8 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="python main.py",
         description="RansomGuard — 랜섬웨어 행위 기반 탐지·차단·복구 시스템")
+    parser.add_argument("--debug", action="store_true",
+                        help="오류가 나면 자세한 내역(traceback)을 그대로 보여 줌")
     sub = parser.add_subparsers(dest="command", metavar="<명령>", required=True)
 
     p = sub.add_parser("run", help="방어 시작 (백업 → 감시 → 경보 시 차단·복원·검증)")
@@ -219,12 +224,30 @@ def build_parser():
     p = sub.add_parser("blocklist", help="차단 목록 보기 / 오탐 해제")
     p.add_argument("--unblock", type=int, metavar="번호", help="이 번호의 차단 해제")
     p.set_defaults(func=cmd_blocklist)
+
+    # --debug 는 명령 앞(python main.py --debug run)과 뒤(python main.py run --debug) 어디에 써도 되게 한다.
+    # SUPPRESS: 명령 뒤에 안 썼을 때 앞에서 정한 값을 덮어쓰지 않게 한다.
+    for p in sub.choices.values():
+        p.add_argument("--debug", action="store_true", default=argparse.SUPPRESS,
+                       help="오류가 나면 자세한 내역(traceback)을 그대로 보여 줌")
     return parser
 
 
 def main():
     args = build_parser().parse_args()
-    sys.exit(args.func(args) or 0)
+    try:
+        code = args.func(args)
+    except KeyboardInterrupt:
+        code = 130
+    except Exception as exc:
+        # 예상하지 못한 오류: 긴 오류 내역(traceback) 대신 한 줄로 보여 준다.
+        # 자세한 내역이 필요하면 --debug 를 붙여 다시 실행한다.
+        if args.debug:
+            raise
+        from ransomguard import ui
+        ui.error(f"{type(exc).__name__}: {exc}", "자세한 내역: 명령 뒤에 --debug 를 붙여 다시 실행하세요.")
+        code = 1
+    sys.exit(code or 0)
 
 
 if __name__ == "__main__":

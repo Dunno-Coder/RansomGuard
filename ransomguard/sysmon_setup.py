@@ -29,6 +29,7 @@ from xml.sax.saxutils import escape
 import psutil
 
 from . import config as cfg
+from . import ui
 
 SERVICE_NAMES = ("Sysmon64", "Sysmon")
 
@@ -90,7 +91,7 @@ def apply(exe=None):
     try:
         with tmp:
             tmp.write(build_rules())
-        print(f"[Sysmon] {action}: {command[0]}")
+        ui.event("info", "Sysmon", f"{action}: {command[0]}")
         result = subprocess.run(command + [tmp.name])
         return result.returncode
     finally:

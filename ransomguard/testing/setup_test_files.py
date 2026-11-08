@@ -17,6 +17,7 @@ setup_test_files.py — 테스트용 더미 파일을 만든다.
 import shutil
 
 from .. import config as cfg
+from .. import ui
 
 # 탐지 엔진이 감시하는 폴더와 반드시 같아야 하므로 설정에서 가져온다.
 TEST_DIR = cfg.WATCH_DIR
@@ -63,6 +64,6 @@ def main(count=DEFAULT_COUNT):
     for name in cfg.CANARY_NAMES:
         (TEST_DIR / name).write_text(fill(cfg.CANARY_CONTENT), encoding="utf-8")
 
-    print(f"[setup] {TEST_DIR} 에 더미 파일 {count}개 + 미끼 파일 {len(cfg.CANARY_NAMES)}개를 만들었습니다.")
+    ui.event("ok", "준비", f"{TEST_DIR.name}/ 에 더미 파일 {count}개 + 미끼 파일 {len(cfg.CANARY_NAMES)}개")
 
 

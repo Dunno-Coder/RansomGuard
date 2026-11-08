@@ -31,6 +31,7 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from . import config as cfg
+from . import ui
 from .backup import SuspiciousFolderError, create_snapshot
 from .blocker import Blocker
 from .culprit import CulpritFinder
@@ -89,6 +90,20 @@ class RansomEventHandler(FileSystemEventHandler):
         # 복원 중에는 이벤트를 무시한다. 복원도 파일을 대량으로 바꾸고 미끼 파일까지 되돌리므로,
         # 무시하지 않으면 "복원 작업"을 "공격"으로 오인해 경보를 또 낸다.
         self.paused = False
+        # 화면에 이미 보여 준 파일: 같은 파일은 WINDOW_SECONDS 동안 한 줄만 보여 준다
+        self.shown = {}
+
+    def _show_file(self, key, text):
+        """파일 하나의 변화를 흐린 색으로 한 줄. 같은 파일에 이벤트가 여러 번 와도 한 번만."""
+        if not cfg.LOG_MONITOR:          # --quiet 면 화면에 띄우지 않는다
+            return
+        now = time.time()
+        if now - self.shown.get(key, 0) < cfg.WINDOW_SECONDS:
+            return
+        if len(self.shown) > 5000:       # 오래 켜 두어도 기억이 끝없이 늘지 않게
+            self.shown = {k: t for k, t in self.shown.items() if now - t < cfg.WINDOW_SECONDS}
+        self.shown[key] = now
+        ui.file(text)
 
     def dispatch(self, event):
         # watchdog 이 on_created 등을 부르기 전에 거치는 입구. 여기서 한 번에 거른다.
@@ -122,7 +137,6 @@ class RansomEventHandler(FileSystemEventHandler):
         src = Path(event.src_path).name
         dest = Path(event.dest_path).name
         if cfg.LOG_MONITOR:
-            print(f"[이름변경] {src} → {dest}")
             log_event("monitor", file=dest, reason=f"이름 변경: {src} → {dest}")
 
         # 확장자 변경 방식 (가): 이름 바꾸기. 바뀌기 전후의 확장자를 비교한다.
@@ -133,7 +147,8 @@ class RansomEventHandler(FileSystemEventHandler):
             self.ext_changes.append((time.time(), src, new_ext))
 
         # 이름이 바뀐 파일의 내용도 확인한다 (기준선은 원래 이름으로 찾는다)
-        self._check_entropy(event.dest_path, original=src)
+        jump = self._check_entropy(event.dest_path, original=src)
+        self._show_file(src, _jump_text(src, jump) if jump else f"{src} → {dest}")
         self._check_canary(src, f"이름 변경 → {dest}")
 
         # 바뀌기 전 이름으로 센다. 원래 있던 파일 하나가 공격당한 것이므로,
@@ -143,6 +158,7 @@ class RansomEventHandler(FileSystemEventHandler):
     def _check_entropy(self, path, original=None):
         """
         파일 내용의 엔트로피가 기준선보다 크게 뛰었는지(변화량) 확인한다.
+        처음 급증한 경우 (이전 값, 지금 값) 을 돌려준다. 아니면 None.
 
         왜 기준선과 비교하나?
           zip·jpg 같은 압축 파일은 원래부터 엔트로피가 높다. "높은 파일"을 모두
@@ -168,11 +184,11 @@ class RansomEventHandler(FileSystemEventHandler):
             self.baseline[name] = after
             return
         if is_entropy_jump(before, after):
-            # 같은 파일에 수정 이벤트가 여러 번 와도 화면에는 한 번만 알린다
-            if original not in {o for _, o in self.entropy_jumps}:
-                print(f"  ↳ 엔트로피 급증: {original} {before:.1f} → {after:.1f} (+{after - before:.1f})")
+            # 같은 파일에 수정 이벤트가 여러 번 와도 "처음 급증"만 화면에 알리도록 돌려준다
+            first = original not in {o for _, o in self.entropy_jumps}
             self.entropy_jumps.append((time.time(), original))
             # 급증한 파일은 기준선을 갱신하지 않는다 (원래 값을 기억해 둬야 이후에도 비교 가능)
+            return (before, after) if first else None
         else:
             # 정상적인 수정이면 기준선을 새 값으로 갱신한다
             self.baseline[original] = after
@@ -199,10 +215,16 @@ class RansomEventHandler(FileSystemEventHandler):
             return
         name = Path(path).name
         if cfg.LOG_MONITOR:
-            print(f"[{kind}] {name}")
             log_event("monitor", file=name, reason=f"파일 {kind}")
+        jump = self._check_entropy(path) if kind in ("생성", "수정") else None
+        # 화면에는 "눈여겨볼 변화"만 파일당 한 줄 보여 준다. 평범한 수정은 생략 (log.jsonl 에는 전부 남음)
+        if jump:
+            self._show_file(name, _jump_text(name, jump))
+        elif kind == "삭제":
+            self._show_file(name, f"{name}  삭제")
+        elif kind == "생성":
+            self._show_file(name, f"{name}  새로 생김")
         if kind in ("생성", "수정"):
-            self._check_entropy(path)
             self._check_ransom_note(path)
         if kind in ("수정", "삭제"):
             self._check_canary(name, kind)
@@ -228,7 +250,7 @@ class RansomEventHandler(FileSystemEventHandler):
         self.canary_hits.append((time.time(), name, what))
         if first:
             reason = f"미끼 파일 {what} — 정상 작업에서는 건드리지 않는 파일"
-            print(f"  [미끼] {reason}")
+            ui.event("warn", "미끼 파일", f"{name}  {what}")
             log_event("canary", file=name, risk_score=cfg.WEIGHTS["canary"], reason=reason)
 
     def _check_ransom_note(self, path):
@@ -249,7 +271,8 @@ class RansomEventHandler(FileSystemEventHandler):
         name_hits, content_hits = evidence
         reason = (f"랜섬노트 의심 파일 발견 (이름 키워드: {name_hits or '없음'}, "
                   f"내용 키워드: {content_hits or '없음'}) — 증거 기록, 점수 미반영")
-        print(f"  [랜섬노트] {reason}")
+        keywords = ", ".join(list(name_hits or []) + list(content_hits or []))
+        ui.event("warn", "랜섬노트", f"{name}  (키워드 {keywords})")
         # risk_score 는 지금 점수를 그대로 적는다 (노트가 점수를 올리지는 않는다)
         log_event("detect", file=name, risk_score=self.last_score, reason=reason)
 
@@ -298,7 +321,8 @@ class RansomEventHandler(FileSystemEventHandler):
                 hit = ", ".join(sorted({n for _, n, _ in self.canary_hits}))
                 parts.append(f"미끼 파일 {hit} 변경 (미끼 +{signals['canary']})")
             reason = " / ".join(parts)
-            print(f"  ↳ 위험 점수 {score} | {reason}")
+            short = " · ".join(f"{label} +{signals[key]}" for key, label in SIGNAL_LABELS if signals[key])
+            ui.risk(score, cfg.ALERT_THRESHOLD, short)
             log_event("detect", file=name, risk_score=score, reason=reason)
 
         if score >= cfg.ALERT_THRESHOLD and not self.alerted:
@@ -314,7 +338,11 @@ class RansomEventHandler(FileSystemEventHandler):
                 if not is_admin():
                     why = "관리자 권한이 아니라 Sysmon 기록을 읽을 수 없음"
                 reason += f" / 범인 프로세스를 특정하지 못함 (원인: {why})"
-            print(f"  [경보] {reason}")
+            if culprit:
+                ui.event("alert", "경보", f"{score}점 · 범인 {_culprit_label(culprit)}  (PID {culprit['pid']})")
+            else:
+                ui.event("alert", "경보", f"{score}점 · 범인을 찾지 못함")
+                ui.note(f"원인: {why}")
             log_event("alert", file=name, risk_score=score, reason=reason,
                       process=culprit["name"] if culprit else None,
                       pid=culprit["pid"] if culprit else None)
@@ -331,6 +359,33 @@ class RansomEventHandler(FileSystemEventHandler):
 # ---------------------------------------------------------------------------
 # 경보 이후의 대응: 차단 → 복원 → 검증
 # ---------------------------------------------------------------------------
+SIGNAL_LABELS = (("canary", "미끼"), ("entropy", "엔트로피"), ("ext", "확장자"), ("burst", "변경급증"))
+
+
+def _jump_text(name, jump):
+    before, after = jump
+    return f"{name}  내용이 무작위로 바뀜 (엔트로피 {before:.1f} → {after:.1f})"
+
+
+def _culprit_label(culprit):
+    """범인 표시: 'python.exe · attack_sim.py' 처럼 실행한 스크립트까지 보여 준다."""
+    tokens = culprit.get("cmdline", "").split()[1:]
+    script = next((Path(t).name for t in tokens
+                   if t.lower().endswith((".py", ".ps1", ".js", ".vbs", ".bat", ".cmd"))), None)
+    return f"{culprit['name']} · {script}" if script else culprit["name"]
+
+
+def sysmon_running():
+    """Sysmon 서비스가 돌고 있는가 (시작 화면 표시용)"""
+    import psutil
+    for name in ("Sysmon64", "Sysmon"):
+        try:
+            return psutil.win_service_get(name).status() == "running"
+        except psutil.Error:
+            pass
+    return False
+
+
 def is_admin():
     """지금 관리자 권한으로 실행 중인가? (Sysmon 기록은 관리자만 읽을 수 있다)"""
     import ctypes
@@ -356,16 +411,20 @@ def make_responder(blocker, get_handler):
     """
     def respond(culprit, score):
         if not blocker.block(culprit, score):
-            if not blocker.dry_run:
-                print("  [대응] 차단하지 못해 자동 복원을 보류합니다. 확인 후 python main.py recover 실행")
+            why = (blocker.last_reason or "").removeprefix("[연습 모드] ").removeprefix("차단 실패: ")
+            if blocker.dry_run:
+                ui.event("info", "연습 모드", why)
+            else:
+                ui.event("fail", "차단 실패", why)
+                ui.note("자동 복원 보류 — 공격이 멈춘 것을 확인한 뒤 python main.py recover")
             return
-        print("  [대응] 공격 프로세스 종료 → 백업에서 복원합니다")
+        ui.event("alert", "차단", blocker.last_reason or "")
         handler = get_handler()
         handler.paused = True
         try:
-            restored = restore_all(reason=f"차단 후 자동 복원 (위험 점수 {score})")
-            result = verify()
-            print(f"  [대응] {restored}개 복원 / " + result["reason"])
+            restored, quarantined = restore_all(reason=f"차단 후 자동 복원 (위험 점수 {score})")
+            ui.event("ok", "복원", f"{restored}개 복원 · {quarantined}개 격리")
+            ui.verify_result(verify())
             # 복원으로 생긴 파일 이벤트가 watchdog 을 거쳐 도착할 때까지 잠깐 기다렸다가 버린다
             time.sleep(1.0)
         finally:
@@ -388,7 +447,7 @@ def main(args):
     # 1) 코드 기본값 → 2) 설정 파일
     if args.config is not None:
         if not args.config.exists():
-            print(f"설정 파일이 없습니다: {args.config}")
+            ui.error(f"설정 파일이 없습니다: {args.config}")
             return
         config_used = args.config
     elif cfg.DEFAULT_CONFIG.exists():
@@ -409,19 +468,18 @@ def main(args):
         cfg.BLOCK_DRY_RUN = True
 
     if not cfg.WATCH_DIR.exists():
-        print(f"감시 폴더가 없습니다: {cfg.WATCH_DIR}")
-        print("먼저 'python main.py setup' 을 실행하세요.")
+        ui.error(f"감시 폴더가 없습니다: {cfg.WATCH_DIR}", "먼저 python main.py setup 을 실행하세요.")
         return
 
     # 감시를 켜기 "전에" 백업부터 떠 둔다.
     # 감시보다 먼저 해야 하는 이유: 백업이 있어야 나중에 복구(recover)가 가능하고,
     # 백업하느라 파일을 읽는 동작이 탐지 엔진의 감시 이벤트에 섞이지도 않는다.
+    backup_problem = None
     try:
-        n = create_snapshot()
-        print(f"[백업] {cfg.WATCH_DIR.name}/ → {cfg.SNAPSHOT_DIR.relative_to(cfg.BASE_DIR)}/ ({n}개 파일)")
+        backup_status = f"백업 {create_snapshot()}개"
     except SuspiciousFolderError as exc:
         # 백업은 거부하지만 감시는 켠다. 공격이 아직 진행 중이라면 막아야 하기 때문이다.
-        print(f"[백업 거부] 보호 폴더가 이미 공격받은 흔적: {exc} → {exc.kept}")
+        backup_status, backup_problem = "백업 거부", exc
 
     # timeout 을 짧게 줘야 공격 중에도 이벤트가 바로 도착한다 (config.OBSERVER_TIMEOUT 설명 참고)
     observer = Observer(timeout=cfg.OBSERVER_TIMEOUT)
@@ -436,17 +494,22 @@ def main(args):
     observer.start()
 
     config_name = config_used.name if config_used else "없음(코드 기본값)"
-    if not is_admin():
+    admin = is_admin()
+    # 시작 화면은 한 줄 요약. 세부 설정값은 log.jsonl 의 "감시 시작" 기록에 전부 남는다.
+    ui.header("RansomGuard", [
+        f"보호 폴더 {cfg.WATCH_DIR.name}", backup_status,
+        f"관리자 {'예' if admin else '아니오'}", f"Sysmon {'정상' if sysmon_running() else '없음'}",
+        f"경보 {cfg.ALERT_THRESHOLD}점 / {cfg.WINDOW_SECONDS}초", f"설정 {config_name}"])
+    if backup_problem:
+        ui.warn(f"백업 거부 — 보호 폴더가 이미 공격받은 흔적: {backup_problem}", backup_problem.kept)
+    if not admin:
         # 탐지·경보는 되지만 범인을 못 찾으므로 차단·자동 복원이 일어나지 않는다. 시작할 때 바로 알린다.
         warning = "관리자 권한이 아닙니다 → 범인 찾기(Sysmon)가 불가능해 차단·자동 복원이 되지 않습니다"
-        print(f"[경고] {warning}\n       관리자 터미널에서 다시 실행하세요.\n")
+        ui.warn(warning, "관리자 터미널에서 다시 실행하세요.")
         log_event("monitor", reason=f"경고: {warning}")
-    print(f"[감시 시작] {cfg.WATCH_DIR}")
-    print(f"설정 파일: {config_name}")
-    print(f"윈도우 {cfg.WINDOW_SECONDS}초 / 경보 임계값 {cfg.ALERT_THRESHOLD}점 / 가중치 {cfg.WEIGHTS}")
-    if not cfg.LOG_MONITOR:
-        print("(--quiet: 파일 이벤트 하나하나는 표시하지 않음)")
-    print("종료하려면 Ctrl+C 를 누르세요.\n")
+    if cfg.BLOCK_DRY_RUN:
+        ui.warn("연습 모드(--dry-run): 공격 프로세스를 죽이지 않고 기록만 합니다")
+    ui.event("info", "감시 시작", "Ctrl+C 로 종료" + ("" if cfg.LOG_MONITOR else " · 파일 변화는 표시 안 함(--quiet)"))
     # 실제로 적용된 설정을 로그에 남긴다 → 나중에 log.jsonl 만 봐도 실험 조건을 알 수 있다
     log_event("monitor", reason=f"감시 시작 (설정 파일: {config_name})",
               settings=cfg.current_settings())
@@ -457,7 +520,7 @@ def main(args):
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("\n[감시 종료]")
+        ui.event("info", "감시 종료")
     finally:
         blocker.stop_guard()
         observer.stop()

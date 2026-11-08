@@ -37,6 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config as cfg
+from . import ui
 from .backup import _check_paths, file_sha256, load_manifest
 from .logger import log_event
 from .verify import verify
@@ -122,7 +123,7 @@ def restore_files(names, reason="탐지 엔진이 보고한 파일만 복원"):
     """
     [선택 복원] names 에 있는 파일만 백업에서 되돌린다.
     names: 보호 폴더 기준 파일 이름(상대 경로) 목록. 바뀐 이름(.locked)이어도 된다.
-    돌려주는 값: 복원한 파일 개수
+    돌려주는 값: (복원한 파일 개수, 격리한 파일 개수)
     """
     # 같은 이름이 여러 번 와도 한 번만 처리
     rels = [Path(n) for n in dict.fromkeys(names)]
@@ -154,7 +155,7 @@ def restore_files(names, reason="탐지 엔진이 보고한 파일만 복원"):
     if skipped:
         reason_done += f", 백업에 없어 건너뜀: {', '.join(skipped)}"
     log_event("recover_done", restored=restored, reason=reason_done)
-    return restored
+    return restored, quarantine.count
 
 
 def restore_all(reason="보호 폴더 전체를 백업 시점으로 복원"):
@@ -162,7 +163,7 @@ def restore_all(reason="보호 폴더 전체를 백업 시점으로 복원"):
     [전체 복원] 보호 폴더를 백업과 똑같은 상태로 맞춘다.
       - 백업에 있는 파일: 내용이 다르거나 없어졌으면 백업본으로 되돌린다
       - 백업에 없는 파일: 격리 폴더로 옮긴다 (지우지 않음)
-    돌려주는 값: 복원한 파일 개수
+    돌려주는 값: (복원한 파일 개수, 격리한 파일 개수)
     """
     backed_up = _begin(reason)
     expected = load_manifest()          # 백업 당시 해시 (verify.py 와 같은 기준)
@@ -188,19 +189,17 @@ def restore_all(reason="보호 폴더 전체를 백업 시점으로 복원"):
     if quarantine.count:
         reason_done += f"({quarantine.dir.name})"
     log_event("recover_done", restored=restored, reason=reason_done)
-    return restored
+    return restored, quarantine.count
 
 
 def main(files=None):
     """files 가 있으면 선택 복원, 없으면 전체 복원. 끝나면 검증까지 한다."""
     if files:
-        n = restore_files(files)
-        print(f"[복원] 선택 복원: {n}개 파일을 되돌렸습니다.")
+        restored, quarantined = restore_files(files)
+        ui.event("ok", "선택 복원", f"{restored}개 복원 · {quarantined}개 격리")
     else:
-        n = restore_all()
-        print(f"[복원] 전체 복원: {n}개 파일을 되돌렸습니다.")
+        restored, quarantined = restore_all()
+        ui.event("ok", "전체 복원", f"{restored}개 복원 · {quarantined}개 격리")
 
     # 복원했다고 끝이 아니다: "정말 원래대로 돌아왔는가"를 해시로 증명해야 끝난다
-    result = verify()
-    print(("[검증 통과] " if result["ok"] else "[검증 실패] ") + result["reason"])
-    print("자세한 내용은 log.jsonl 의 recover_* / verify 기록을 보세요.")
+    ui.verify_result(verify())

@@ -15,6 +15,8 @@ config.py — 설정값과 설정 파일(config.json) 처리
 import json
 from pathlib import Path
 
+from . import ui
+
 # ---------------------------------------------------------------------------
 # 경로
 # ---------------------------------------------------------------------------
@@ -200,7 +202,7 @@ def apply_config(path):
                 if signal in WEIGHTS:
                     WEIGHTS[signal] = weight
                 else:
-                    print(f"[설정 경고] weights 에 모르는 신호 '{signal}' (무시함)")
+                    ui.warn(f"설정 파일: weights 에 모르는 신호 '{signal}' (무시함)")
         elif key in CONFIG_KEYS:
             var = CONFIG_KEYS[key]
             # 확장자 목록은 JSON 에선 리스트([...])지만, 코드에선 집합(set)으로 쓴다
@@ -208,7 +210,7 @@ def apply_config(path):
                 value = {v.lower() for v in value}
             globals()[var] = value
         else:
-            print(f"[설정 경고] 모르는 설정 이름 '{key}' (무시함, 오타인지 확인하세요)")
+            ui.warn(f"설정 파일: 모르는 설정 이름 '{key}' (무시함, 오타인지 확인하세요)")
 
 
 def current_settings():

@@ -47,6 +47,8 @@ Sysmon 기록은 관리자만 읽을 수 있으므로 `python main.py run`도 **
 | `python main.py check` | 범인 찾기(Sysmon)가 동작하는지 점검 (관리자 터미널) |
 
 명령별 옵션은 `python main.py <명령> --help`.
+오류가 나면 한 줄로 원인을 보여 줍니다. 자세한 내역(traceback)이 필요하면 명령에 `--debug`를 붙이세요.
+`python main.py run --quiet`은 파일 하나하나의 변화(흐린 줄)를 화면과 log.jsonl에서 뺍니다.
 
 ## 시험 순서
 

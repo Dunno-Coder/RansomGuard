@@ -46,6 +46,7 @@ from pathlib import Path
 import psutil
 
 from . import config as cfg
+from . import ui
 from .logger import log_event
 
 
@@ -110,7 +111,7 @@ def _load_entries():
         except OSError:
             where = "옮기지 못함"
         reason = f"차단 목록 파일을 읽을 수 없어 빈 목록으로 시작 ({exc}) — 원래 파일은 {where}"
-        print(f"[경고] {reason}")
+        ui.warn(reason)
         log_event("block", reason=reason)
         return []
 
@@ -132,6 +133,7 @@ class Blocker:
         self._stop = threading.Event()
         self._guard = None
         self._lock = threading.Lock()
+        self.last_reason = None   # 마지막 차단 결과 (화면 표시용)
 
     # ------------------------------------------------------------------
     # 보호 확인
@@ -156,7 +158,7 @@ class Blocker:
         돌려주는 값: 범인 프로세스를 실제로 종료했으면 True
         """
         if not culprit:
-            log_event("block", risk_score=score,
+            self._record(risk_score=score,
                       reason="차단 실패: 범인 프로세스를 특정하지 못함 (Sysmon 확인 필요)")
             return False
 
@@ -165,18 +167,18 @@ class Blocker:
             proc = psutil.Process(pid)
             # 1) PID 재사용 확인: 시작 시각이 다르면 다른 프로그램이다
             if abs(proc.create_time() - culprit["create_time"]) > 0.01:
-                log_event("block", risk_score=score, process=culprit["name"], pid=pid,
+                self._record(risk_score=score, process=culprit["name"], pid=pid,
                           reason="차단 취소: 같은 PID 를 다른 프로세스가 쓰고 있음 (PID 재사용)")
                 return False
         except psutil.NoSuchProcess:
-            log_event("block", risk_score=score, process=culprit["name"], pid=pid,
+            self._record(risk_score=score, process=culprit["name"], pid=pid,
                       reason="차단 불필요: 범인 프로세스가 이미 종료됨")
             return False
 
         # 2) 보호 목록 확인
         why = self._protected_reason(proc)
         if why:
-            log_event("block", risk_score=score, process=culprit["name"], pid=pid,
+            self._record(risk_score=score, process=culprit["name"], pid=pid,
                       reason=f"차단 거부: 보호 대상 — {why}")
             return False
 
@@ -184,7 +186,7 @@ class Blocker:
         info = self._describe(proc)
 
         if self.dry_run:
-            log_event("block", risk_score=score, process=info["name"], pid=pid,
+            self._record(risk_score=score, process=info["name"], pid=pid,
                       reason=f"[연습 모드] 종료했을 프로세스: {info['cmdline']}")
             return False
 
@@ -206,10 +208,15 @@ class Blocker:
         else:
             guard = "재실행 감시 불가(실행한 파일을 알 수 없음)"
         result = "종료 실패" if alive else "종료 완료"
-        log_event("block", risk_score=score, process=info["name"], pid=pid,
+        self._record(risk_score=score, process=info["name"], pid=pid,
                   reason=f"공격 프로세스 {result} (자식 {killed_children}개 포함), {guard}",
                   exe=info["exe"], target=info["target"])
         return not alive
+
+    def _record(self, **fields):
+        """차단 결과를 log.jsonl 에 남기고, 화면에 보여 줄 수 있게 기억해 둔다."""
+        self.last_reason = fields["reason"]
+        log_event("block", **fields)
 
     def _describe(self, proc):
         target = _target_file(proc)
@@ -292,7 +299,7 @@ class Blocker:
         log_event("block", process=name, pid=pid,
                   reason=f"재실행 차단: 이전에 차단한 프로그램({by_hash[digest]['target']})이 "
                          f"다시 실행되어 즉시 종료", target=str(target))
-        print(f"  [재실행 차단] {name} (PID {pid}) — {target}")
+        ui.event("alert", "재실행 차단", f"{Path(target).name}  (PID {pid}) 즉시 종료")
 
 
 # ----------------------------------------------------------------------
@@ -303,16 +310,20 @@ def manage(unblock=None):
     entries = _load_entries()
     if unblock is None:
         if not entries:
-            print("차단 목록이 비어 있습니다.")
-        for i, e in enumerate(entries, 1):
-            print(f"{i}. [{e['time']}] {e['name']} — {e['target']}")
+            ui.event("info", "차단 목록", "비어 있음")
+            return
+        ui.event("info", "차단 목록", f"{len(entries)}개 — 해제: python main.py blocklist --unblock 번호")
+        ui.table(["번호", "차단 시각", "프로그램", "경로"],
+                 [[i, e["time"].replace("T", " "), Path(e["target"]).name, e["target"]]
+                  for i, e in enumerate(entries, 1)])
         return
 
     if not 1 <= unblock <= len(entries):
-        print(f"{unblock}번 항목이 없습니다. python main.py blocklist 로 번호를 확인하세요.")
+        ui.error(f"{unblock}번 항목이 없습니다.", "python main.py blocklist 로 번호를 확인하세요.")
         return
     removed = entries.pop(unblock - 1)
     _save_entries(entries)
     log_event("block", process=removed["name"],
               reason=f"차단 해제 (사람이 직접): {removed['target']}")
-    print(f"차단 해제: {removed['name']} — {removed['target']}")
+    ui.event("ok", "차단 해제", Path(removed["target"]).name)
+    ui.note("방어 시스템이 켜져 있다면 껐다 켜야 반영됩니다.")
