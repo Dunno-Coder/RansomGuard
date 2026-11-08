@@ -2,3 +2,4 @@ __pycache__/
 log.jsonl
 test_files/
 .idea/
+.venv/

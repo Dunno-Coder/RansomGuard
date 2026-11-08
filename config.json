@@ -24,8 +24,5 @@
   "ent_min_files": 1,
   "ent_max_files": 5,
 
-  "culprit_min_gap": 0.5,
-  "culprit_min_write_bytes": 16384,
-
   "log_monitor": true
 }

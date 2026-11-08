@@ -92,9 +92,9 @@ WEIGHTS = {
     # 실시간 차단(kill) 판단에는 쓸 수 없기 때문. 대신 증거로만 기록한다.
 }
 
-# 범인 프로세스 찾기 기준 (culprit.py)
-CULPRIT_MIN_GAP = 0.5               # 쓰기량을 비교할 최소 간격(초). 너무 짧으면 차이가 안 보인다
-CULPRIT_MIN_WRITE_BYTES = 16 * 1024 # 그 사이 이만큼(16KB)도 안 썼으면 범인으로 보지 않는다
+# 범인 프로세스 찾기(culprit.py, Sysmon 기반) 설정은 culprit.py 안의 기본값을 쓴다.
+#   SYSMON_POLL_SECONDS / SYSMON_LOOKBACK_SECONDS / SYSMON_MAX_RECORDS
+#   바꾸고 싶으면 여기에 같은 이름으로 적으면 culprit.py 가 그 값을 쓴다.
 
 # 파일 이벤트 하나하나(monitor)를 화면과 로그에 남길지.
 # 파일 1000개 실험에서는 수천 줄이 쌓이므로 --quiet 로 끌 수 있다.
@@ -129,8 +129,6 @@ CONFIG_KEYS = {
     "entropy_floor": "ENTROPY_FLOOR",
     "ent_min_files": "ENT_MIN_FILES",
     "ent_max_files": "ENT_MAX_FILES",
-    "culprit_min_gap": "CULPRIT_MIN_GAP",
-    "culprit_min_write_bytes": "CULPRIT_MIN_WRITE_BYTES",
     "log_monitor": "LOG_MONITOR",
 }
 
