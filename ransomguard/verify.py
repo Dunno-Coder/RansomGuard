@@ -20,15 +20,15 @@ verify.py — 복원이 끝난 뒤 "피해 0"인지 SHA-256 해시로 검증한�
   3) 백업에 없던 파일(랜섬노트, .locked 파일)이 남아 있지 않다    (extra 없음)
 
 사용법:
-  python verify.py      → 지금 상태를 검증하고 결과를 log.jsonl 에 남긴다
-  (recover.py 는 복원이 끝나면 자동으로 이 검증을 실행한다)
+  python main.py verify   → 지금 상태를 검증하고 결과를 log.jsonl 에 남긴다
+  (복원이 끝나면 자동으로 이 검증이 실행된다)
 
 안전 원칙: 이 모듈은 파일을 읽기만 한다. 아무것도 쓰거나 바꾸지 않는다 (로그 제외).
 """
 
-import config as cfg
-from backup import _check_paths, file_sha256, load_manifest
-from logger import log_event
+from . import config as cfg
+from .backup import _check_paths, file_sha256, load_manifest
+from .logger import log_event
 
 
 def verify():
@@ -88,8 +88,3 @@ def _preview(names, limit=3):
     """로그가 너무 길어지지 않게 앞의 몇 개만 보여 준다."""
     shown = ", ".join(names[:limit])
     return shown + (f" 외 {len(names) - limit}개" if len(names) > limit else "")
-
-
-if __name__ == "__main__":
-    result = verify()
-    print(("[검증 통과] " if result["ok"] else "[검증 실패] ") + result["reason"])

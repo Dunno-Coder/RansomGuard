@@ -16,8 +16,8 @@ backup.py — 보호 폴더(test_files/)를 백업 보관소(backup_vault/)에 �
    이 프로젝트에서는 안전 원칙상 프로젝트 폴더 안에서만 움직이므로 "형제 폴더"로 격리했다.)
 
 사용법:
-  python backup.py      → 지금 test_files/ 를 backup_vault/snapshot/ 에 백업
-  (detector.py 를 켜면 감시를 시작하기 전에 자동으로 한 번 실행된다)
+  python main.py backup   → 지금 test_files/ 를 backup_vault/snapshot/ 에 백업
+  (python main.py run 으로 방어를 켜면 감시를 시작하기 전에 자동으로 한 번 실행된다)
 
 안전 원칙:
   - 읽는 곳은 test_files/, 쓰는 곳은 backup_vault/ 뿐이다. 다른 경로는 건드리지 않는다.
@@ -29,8 +29,8 @@ import json
 import os
 import shutil
 
-import config as cfg
-from logger import log_event
+from . import config as cfg
+from .logger import log_event
 
 # 백업을 만드는 도중에 쓰는 임시 폴더 / 교체할 때 잠깐 옛 백업을 옮겨 두는 폴더
 _TMP_DIR = cfg.BACKUP_DIR / "snapshot.tmp"
@@ -84,6 +84,46 @@ def _check_paths():
         raise RuntimeError(f"백업 폴더와 보호 폴더가 겹칩니다: {src} / {vault}")
 
 
+class SuspiciousFolderError(Exception):
+    """보호 폴더가 이미 공격받은 것으로 보여 백업을 거부했을 때."""
+
+    def __init__(self, problems, kept):
+        super().__init__("; ".join(problems))
+        self.problems = problems
+        self.kept = kept
+
+
+def folder_problems():
+    """
+    보호 폴더에서 "이미 공격받았다"는 흔적을 찾는다. 없으면 빈 목록.
+
+    무엇을 보나? 정상이라면 절대 생기지 않는 것 두 가지만 본다.
+      1) 미끼 파일이 없어졌거나 내용이 바뀌었다
+         미끼 파일 내용은 우리가 직접 만든 것이라 정확히 안다. 사람은 미끼를 건드릴 이유가 없다.
+      2) 알려진 랜섬웨어 확장자(.locked 등) 파일이 있다
+    일반 문서가 바뀐 것은 보지 않는다. 사람이 평소에 문서를 고치는 것과 구별할 수 없기 때문이다.
+    """
+    problems = []
+    for name in cfg.CANARY_NAMES:
+        p = cfg.WATCH_DIR / name
+        if not p.is_file():
+            problems.append(f"미끼 파일 없음: {name}")
+            continue
+        try:
+            # Windows 는 텍스트 파일의 줄바꿈을 \r\n 으로 저장하므로 \n 으로 맞춘 뒤 비교한다
+            text = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        except (OSError, UnicodeDecodeError):
+            text = None
+        # 미끼 파일은 CANARY_CONTENT 를 여러 번 반복한 내용이다
+        if not text or text.replace(cfg.CANARY_CONTENT, "") != "":
+            problems.append(f"미끼 파일 내용 변경: {name}")
+    ransom = [p.name for p in cfg.WATCH_DIR.rglob("*")
+              if p.is_file() and p.suffix.lower() in cfg.KNOWN_RANSOM_EXTS]
+    if ransom:
+        problems.append(f"랜섬웨어 확장자 파일 {len(ransom)}개 (예: {ransom[0]})")
+    return problems
+
+
 def create_snapshot():
     """
     test_files/ 전체를 backup_vault/snapshot/ 에 복사한다.
@@ -98,6 +138,16 @@ def create_snapshot():
     _check_paths()
     if not cfg.WATCH_DIR.exists():
         raise FileNotFoundError(f"보호 폴더가 없습니다: {cfg.WATCH_DIR}")
+
+    # ⓪ 백업하기 전에 보호 폴더가 멀쩡한지 먼저 본다.
+    #    이미 공격받은 상태를 백업하면, 망가진 파일이 "정답"으로 저장되고
+    #    예전의 깨끗한 백업까지 덮어써 복구 수단을 잃는다. (실제로 시험 중에 겪은 일)
+    problems = folder_problems()
+    if problems:
+        kept = "이전 백업을 그대로 유지" if cfg.SNAPSHOT_DIR.exists() else "보관된 백업 없음"
+        log_event("backup", reason=f"백업 거부: 보호 폴더가 이미 공격받은 흔적 "
+                                   f"({'; '.join(problems)}) → {kept}", backed_up=0)
+        raise SuspiciousFolderError(problems, kept)
 
     cfg.BACKUP_DIR.mkdir(exist_ok=True)
     # 지난번에 중간에 멈춘 흔적이 있으면 정리 (backup_vault/ 안의 임시 폴더만 지운다)
@@ -136,8 +186,3 @@ def create_snapshot():
                                f"{cfg.BACKUP_DIR.name}/{cfg.SNAPSHOT_DIR.name}/",
               backed_up=count)
     return count
-
-
-if __name__ == "__main__":
-    n = create_snapshot()
-    print(f"[백업] {cfg.WATCH_DIR} → {cfg.SNAPSHOT_DIR} ({n}개 파일)")

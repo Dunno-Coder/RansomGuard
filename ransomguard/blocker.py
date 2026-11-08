@@ -31,11 +31,10 @@ blocker.py — 탐지 엔진이 지목한 공격 프로세스를 멈추고 종�
   않는다"는 안전 원칙 때문에, 파일은 그대로 두고 "실행되면 바로 끈다"로 막는다.
 
 사용법 (오탐으로 차단된 프로그램을 풀어 줄 때):
-  python blocker.py --list          → 차단 목록 보기
-  python blocker.py --unblock 1     → 1번 항목 차단 해제
+  python main.py blocklist               → 차단 목록 보기
+  python main.py blocklist --unblock 1   → 1번 항목 차단 해제
 """
 
-import argparse
 import hashlib
 import json
 import os
@@ -46,8 +45,8 @@ from pathlib import Path
 
 import psutil
 
-import config as cfg
-from logger import log_event
+from . import config as cfg
+from .logger import log_event
 
 
 def _sha256(path):
@@ -171,7 +170,10 @@ class Blocker:
         # 4) 기록 + 차단 목록에 추가
         entry = {**info, "time": datetime.now().isoformat(timespec="seconds"),
                  "risk_score": score, "children_killed": killed_children}
-        if info["sha256"]:
+        never = {p.resolve() for p in cfg.NEVER_BLOCKLIST}
+        if info["target"] and Path(info["target"]).resolve() in never:
+            guard = "재실행 감시 제외(방어 시스템 실행 파일)"
+        elif info["sha256"]:
             with self._lock:
                 if info["sha256"] not in {e["sha256"] for e in self.entries}:
                     self.entries.append(entry)
@@ -272,30 +274,21 @@ class Blocker:
 # ----------------------------------------------------------------------
 # 차단 목록 관리 (오탐 해제용)
 # ----------------------------------------------------------------------
-def main():
-    parser = argparse.ArgumentParser(description="차단 목록 관리")
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--list", action="store_true", help="차단 목록 보기")
-    group.add_argument("--unblock", type=int, metavar="번호", help="이 번호의 차단 해제")
-    args = parser.parse_args()
-
+def manage(unblock=None):
+    """unblock 이 없으면 차단 목록을 보여 주고, 번호가 있으면 그 항목을 차단 해제한다."""
     entries = _load_entries()
-    if args.list:
+    if unblock is None:
         if not entries:
             print("차단 목록이 비어 있습니다.")
         for i, e in enumerate(entries, 1):
             print(f"{i}. [{e['time']}] {e['name']} — {e['target']}")
         return
 
-    if not 1 <= args.unblock <= len(entries):
-        print(f"{args.unblock}번 항목이 없습니다. --list 로 번호를 확인하세요.")
+    if not 1 <= unblock <= len(entries):
+        print(f"{unblock}번 항목이 없습니다. python main.py blocklist 로 번호를 확인하세요.")
         return
-    removed = entries.pop(args.unblock - 1)
+    removed = entries.pop(unblock - 1)
     _save_entries(entries)
     log_event("block", process=removed["name"],
               reason=f"차단 해제 (사람이 직접): {removed['target']}")
     print(f"차단 해제: {removed['name']} — {removed['target']}")
-
-
-if __name__ == "__main__":
-    main()

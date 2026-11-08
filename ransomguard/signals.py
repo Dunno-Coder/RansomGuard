@@ -18,7 +18,7 @@ from collections import Counter
 from ctypes import wintypes
 from pathlib import Path
 
-import config as cfg
+from . import config as cfg
 
 
 # ---------------------------------------------------------------------------

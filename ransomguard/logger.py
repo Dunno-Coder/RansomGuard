@@ -6,9 +6,17 @@ logger.py — 대시보드 팀원과 약속한 형식으로 log.jsonl 에 기록
 """
 
 import json
+import threading
 from datetime import datetime
 
-import config as cfg
+from . import config as cfg
+
+# 한 번에 한 줄씩만 쓰게 하는 자물쇠.
+# 탐지 엔진은 파일 감시(watchdog)와 대응(차단·복원)을 서로 다른 스레드(동시에 도는 작업 흐름)에서
+# 처리한다. 두 스레드가 같은 순간에 기록하면 Windows 에서는 한 줄이 다른 줄을 덮어써
+# 반쯤 잘린 줄이 남는다 (시험 중 실제로 block 기록의 앞부분이 사라졌다).
+# 잘린 줄은 JSON 으로 읽히지 않아 대시보드까지 깨지므로, 기록은 차례로 하나씩 한다.
+_write_lock = threading.Lock()
 
 
 def log_event(event, file="", risk_score=0, reason="", **extra):
@@ -32,5 +40,7 @@ def log_event(event, file="", risk_score=0, reason="", **extra):
         **extra,
     }
     # ensure_ascii=False: 한글 파일명이 \uXXXX 로 깨지지 않고 그대로 저장됨
-    with cfg.LOG_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with _write_lock:
+        with cfg.LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line)

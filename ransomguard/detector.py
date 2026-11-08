@@ -1,5 +1,5 @@
 """
-detector.py — 랜섬웨어 행위 기반 탐지 엔진 (실행 파일)
+detector.py — 랜섬웨어 행위 기반 탐지 엔진 (python main.py run 으로 실행)
 
 지금까지 만든 것:
   1단계: ./test_files/ 폴더 감시 → 파일 이벤트 출력·기록
@@ -12,14 +12,7 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진 (실행 파일)
          Sysmon 이 없거나 권한이 없으면 "범인 프로세스를 특정하지 못함"으로 기록하고
          탐지는 그대로 계속한다.
 
-파일 구성:
-  config.py   설정값, config.json 처리         (차단·복구도 같이 씀)
-  logger.py   log.jsonl 기록                   (차단·복구도 같이 씀)
-  signals.py  행위 신호 계산 (점수 함수들)
-  culprit.py  범인 프로세스 찾기 (Sysmon 이벤트 로그를 읽어 감시 폴더 파일을 건드린 프로세스 식별)
-  detector.py 이 파일: 파일 이벤트를 받아 신호를 모으고, 점수를 합산하고, 경보를 낸다
-  blocker.py  공격 프로세스 종료 + 재실행 방지
-  backup.py / recover.py / verify.py  시작 시 백업, 차단 후 복원, 피해 0 검증
+파일 구성은 ransomguard/__init__.py 에 정리되어 있다.
 
 경보 이후의 흐름: 경보 → 차단(blocker) → 복원(recover) → 검증(verify)
 
@@ -29,7 +22,6 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진 (실행 파일)
 
 """
 
-import argparse
 import threading
 import time
 from collections import deque
@@ -38,14 +30,14 @@ from pathlib import Path
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-import config as cfg
-from backup import create_snapshot
-from blocker import Blocker
-from culprit import CulpritFinder
-from logger import log_event
-from recover import restore_all
-from verify import verify
-from signals import (burst_score, entropy_score, ext_score, file_entropy,
+from . import config as cfg
+from .backup import SuspiciousFolderError, create_snapshot
+from .blocker import Blocker
+from .culprit import CulpritFinder
+from .logger import log_event
+from .recover import restore_all
+from .verify import verify
+from .signals import (burst_score, entropy_score, ext_score, file_entropy,
                      find_note_evidence, is_entropy_jump, is_temp, prune,
                      total_risk)
 
@@ -316,7 +308,12 @@ class RansomEventHandler(FileSystemEventHandler):
             if culprit:
                 reason += f" / 범인 추정: {culprit['name']} (PID {culprit['pid']}, {culprit['evidence']})"
             else:
-                reason += " / 범인 프로세스를 특정하지 못함"
+                # 왜 못 찾았는지도 남긴다. 이유가 없으면 "권한 문제인지, 기록이 없는지"를
+                # 시험을 다시 돌려 가며 추측해야 한다.
+                why = self.culprit.last_error or "최근 기록에서 후보 프로세스를 찾지 못함"
+                if not is_admin():
+                    why = "관리자 권한이 아니라 Sysmon 기록을 읽을 수 없음"
+                reason += f" / 범인 프로세스를 특정하지 못함 (원인: {why})"
             print(f"  [경보] {reason}")
             log_event("alert", file=name, risk_score=score, reason=reason,
                       process=culprit["name"] if culprit else None,
@@ -334,6 +331,15 @@ class RansomEventHandler(FileSystemEventHandler):
 # ---------------------------------------------------------------------------
 # 경보 이후의 대응: 차단 → 복원 → 검증
 # ---------------------------------------------------------------------------
+def is_admin():
+    """지금 관리자 권한으로 실행 중인가? (Sysmon 기록은 관리자만 읽을 수 있다)"""
+    import ctypes
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
 def make_responder(blocker, get_handler):
     """
     경보가 뜨면 부를 함수를 만들어 돌려준다.
@@ -351,7 +357,7 @@ def make_responder(blocker, get_handler):
     def respond(culprit, score):
         if not blocker.block(culprit, score):
             if not blocker.dry_run:
-                print("  [대응] 차단하지 못해 자동 복원을 보류합니다. 확인 후 python recover.py 실행")
+                print("  [대응] 차단하지 못해 자동 복원을 보류합니다. 확인 후 python main.py recover 실행")
             return
         print("  [대응] 공격 프로세스 종료 → 백업에서 복원합니다")
         handler = get_handler()
@@ -376,24 +382,8 @@ def make_responder(blocker, get_handler):
 # ---------------------------------------------------------------------------
 # 실행부
 # ---------------------------------------------------------------------------
-def parse_args():
-    """명령줄 옵션. 실험할 때 자주 바꾸는 것만 둔다 (나머지는 config.json 에서)."""
-    parser = argparse.ArgumentParser(description="랜섬웨어 행위 기반 탐지 엔진")
-    parser.add_argument("--config", type=Path, default=None,
-                        help="설정 파일 경로 (기본: config.json, 없으면 코드 기본값 사용)")
-    parser.add_argument("--threshold", type=int, default=None,
-                        help="경보 임계값 (기본 80)")
-    parser.add_argument("--window", type=int, default=None,
-                        help="최근 몇 초를 볼지 (기본 10)")
-    parser.add_argument("--quiet", action="store_true",
-                        help="파일 이벤트 하나하나(monitor)를 화면·로그에 남기지 않음")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="연습 모드: 공격 프로세스를 죽이지 않고 '죽였을 대상'만 기록")
-    return parser.parse_args()
-
-
-def main():
-    args = parse_args()
+def main(args):
+    """방어 시작. args 는 main.py 의 run 옵션(config, threshold, window, quiet, dry_run)."""
 
     # 1) 코드 기본값 → 2) 설정 파일
     if args.config is not None:
@@ -420,14 +410,18 @@ def main():
 
     if not cfg.WATCH_DIR.exists():
         print(f"감시 폴더가 없습니다: {cfg.WATCH_DIR}")
-        print("먼저 'python setup_test_files.py' 를 실행하세요.")
+        print("먼저 'python main.py setup' 을 실행하세요.")
         return
 
     # 감시를 켜기 "전에" 백업부터 떠 둔다.
     # 감시보다 먼저 해야 하는 이유: 백업이 있어야 나중에 복구(recover)가 가능하고,
     # 백업하느라 파일을 읽는 동작이 탐지 엔진의 감시 이벤트에 섞이지도 않는다.
-    n = create_snapshot()
-    print(f"[백업] {cfg.WATCH_DIR.name}/ → {cfg.SNAPSHOT_DIR.relative_to(cfg.BASE_DIR)}/ ({n}개 파일)")
+    try:
+        n = create_snapshot()
+        print(f"[백업] {cfg.WATCH_DIR.name}/ → {cfg.SNAPSHOT_DIR.relative_to(cfg.BASE_DIR)}/ ({n}개 파일)")
+    except SuspiciousFolderError as exc:
+        # 백업은 거부하지만 감시는 켠다. 공격이 아직 진행 중이라면 막아야 하기 때문이다.
+        print(f"[백업 거부] 보호 폴더가 이미 공격받은 흔적: {exc} → {exc.kept}")
 
     # timeout 을 짧게 줘야 공격 중에도 이벤트가 바로 도착한다 (config.OBSERVER_TIMEOUT 설명 참고)
     observer = Observer(timeout=cfg.OBSERVER_TIMEOUT)
@@ -442,6 +436,11 @@ def main():
     observer.start()
 
     config_name = config_used.name if config_used else "없음(코드 기본값)"
+    if not is_admin():
+        # 탐지·경보는 되지만 범인을 못 찾으므로 차단·자동 복원이 일어나지 않는다. 시작할 때 바로 알린다.
+        warning = "관리자 권한이 아닙니다 → 범인 찾기(Sysmon)가 불가능해 차단·자동 복원이 되지 않습니다"
+        print(f"[경고] {warning}\n       관리자 터미널에서 다시 실행하세요.\n")
+        log_event("monitor", reason=f"경고: {warning}")
     print(f"[감시 시작] {cfg.WATCH_DIR}")
     print(f"설정 파일: {config_name}")
     print(f"윈도우 {cfg.WINDOW_SECONDS}초 / 경보 임계값 {cfg.ALERT_THRESHOLD}점 / 가중치 {cfg.WEIGHTS}")
@@ -463,7 +462,3 @@ def main():
         blocker.stop_guard()
         observer.stop()
         observer.join()
-
-
-if __name__ == "__main__":
-    main()

@@ -44,7 +44,7 @@ from collections import defaultdict, deque
 import psutil
 import win32evtlog
 
-import config as cfg
+from . import config as cfg
 
 
 class CulpritFinder:
@@ -305,12 +305,12 @@ class CulpritFinder:
                             yield record
 
                     finally:
-                        win32evtlog.EvtClose(event)
+                        event.Close()
 
         finally:
 
             if handle is not None:
-                win32evtlog.EvtClose(handle)
+                handle.Close()
 
     def _get_latest_record_id(self):
 
@@ -355,12 +355,12 @@ class CulpritFinder:
                 )
 
             finally:
-                win32evtlog.EvtClose(events[0])
+                events[0].Close()
 
         finally:
 
             if handle is not None:
-                win32evtlog.EvtClose(handle)
+                handle.Close()
 
     # ==========================================================
     # 초기 이벤트 수집

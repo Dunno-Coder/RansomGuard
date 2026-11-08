@@ -15,20 +15,25 @@ config.py — 설정값과 설정 파일(config.json) 처리
 import json
 from pathlib import Path
 
-# 미끼 파일 이름은 더미 파일을 만드는 쪽과 반드시 같아야 한다.
-# 두 곳에 따로 적으면 한쪽만 고쳤을 때 미끼 감시가 조용히 망가지므로, 한 곳에서 가져온다.
-from setup_test_files import CANARY_NAMES  # noqa: F401  (다른 파일이 cfg.CANARY_NAMES 로 씀)
-
 # ---------------------------------------------------------------------------
 # 경로
 # ---------------------------------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
+# 이 파일은 ransomguard/ 폴더 안에 있다. 경로의 기준은 그 한 단계 위(프로젝트 폴더)다.
+BASE_DIR = Path(__file__).resolve().parent.parent
 WATCH_DIR = BASE_DIR / "test_files"   # 감시 대상: 이 폴더 하나뿐
 LOG_FILE = BASE_DIR / "log.jsonl"     # 대시보드 팀원과 약속한 로그 파일
 # 백업 보관소: 감시 폴더(test_files) "바깥"에 둔다. 이유는 backup.py 맨 위 설명 참고.
 BACKUP_DIR = BASE_DIR / "backup_vault"
 SNAPSHOT_DIR = BACKUP_DIR / "snapshot"   # 마지막으로 성공한 백업본
 MANIFEST_FILE = BACKUP_DIR / "manifest.json"   # 백업 당시 각 파일의 SHA-256 (verify.py 가 기준으로 씀)
+
+# 미끼 파일: 이름순으로 맨 앞과 맨 뒤에 오게 한다 (랜섬웨어가 어느 방향으로 훑어도 일찍 걸리게).
+# "!"는 모든 이름보다 앞, "힣"(한글 마지막 글자)은 한글 이름보다 뒤에 온다. ("zzz"는 한글보다 앞이라 안 됨)
+# "~"로 시작하면 안 된다: 탐지 엔진이 "~"로 시작하는 파일을 워드 임시 파일로 보고 무시한다.
+# 탐지(미끼 감시)와 더미 파일 생성(testing/setup_test_files.py)이 모두 이 값을 쓴다.
+# 두 곳에 따로 적으면 한쪽만 고쳤을 때 미끼 감시가 조용히 망가지므로 여기 한 곳에만 둔다.
+CANARY_NAMES = ["!000_가짜_고객명단.xlsx", "힣_가짜_급여대장.xlsx"]
+CANARY_CONTENT = "이 파일은 미끼 파일입니다. 실제 고객 정보가 아닙니다.\n"
 
 # ---------------------------------------------------------------------------
 # 탐지 설정값 (기본값)
@@ -130,6 +135,11 @@ PROTECTED_PROCESS_NAMES = {
     "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe", "fontdrvhost.exe",
     "dwm.exe", "explorer.exe", "msmpeng.exe", "securityhealthservice.exe",
 }
+
+# 차단 목록(재실행 방지)에 절대 올리지 않을 스크립트.
+# main.py 는 방어 시작·복원·검증을 모두 실행하는 입구다. 이게 차단 목록에 오르면
+# 이후 방어 시스템 자신을 켤 수 없게 된다.
+NEVER_BLOCKLIST = {BASE_DIR / "main.py"}
 
 # 스크립트를 실행해 주는 "통역 프로그램". 범인이 python.exe 라고 python.exe 자체를
 # 막으면 탐지 엔진(이것도 python)까지 막힌다. 그래서 이 프로그램들은 "무엇을 실행했나"

@@ -23,24 +23,23 @@ recover.py — 공격을 막은 뒤, 망가진 파일을 백업(backup_vault/sna
   - 나중에 분석(어떤 랜섬노트였나)할 증거로도 남는다.
 
 사용법:
-  python recover.py                       → 전체 복원
-  python recover.py --files 회의록_001.txt 메모_004.txt.locked
-                                          → 목록에 있는 파일만 복원
+  python main.py recover                       → 전체 복원
+  python main.py recover --files 회의록_001.txt 메모_004.txt.locked
+                                               → 목록에 있는 파일만 복원
 
 안전 원칙:
   - 읽는 곳은 backup_vault/, 쓰는 곳은 test_files/ 와 backup_vault/quarantine/ 뿐이다.
   - 파일을 복사하거나 옮길 뿐, 지우거나 암호화하지 않는다.
 """
 
-import argparse
 import shutil
 from datetime import datetime
 from pathlib import Path
 
-import config as cfg
-from backup import _check_paths, file_sha256, load_manifest
-from logger import log_event
-from verify import verify
+from . import config as cfg
+from .backup import _check_paths, file_sha256, load_manifest
+from .logger import log_event
+from .verify import verify
 
 QUARANTINE_DIR = cfg.BACKUP_DIR / "quarantine"
 
@@ -111,9 +110,9 @@ def _begin(reason):
     _check_paths()
     if not cfg.SNAPSHOT_DIR.exists():
         # 백업이 없으면 되돌릴 기준이 없다. 억지로 진행하지 않고 멈춘다.
-        raise FileNotFoundError(f"백업이 없습니다: {cfg.SNAPSHOT_DIR} (먼저 backup.py 실행)")
+        raise FileNotFoundError(f"백업이 없습니다: {cfg.SNAPSHOT_DIR} (먼저 python main.py backup)")
     if not cfg.MANIFEST_FILE.exists():
-        raise FileNotFoundError(f"해시 목록이 없습니다: {cfg.MANIFEST_FILE} (backup.py 를 다시 실행)")
+        raise FileNotFoundError(f"해시 목록이 없습니다: {cfg.MANIFEST_FILE} (python main.py backup 을 다시 실행)")
     cfg.WATCH_DIR.mkdir(exist_ok=True)   # 공격으로 폴더째 사라졌어도 다시 만든다
     log_event("recover_start", reason=reason)
     return _relative_files(cfg.SNAPSHOT_DIR)
@@ -192,14 +191,10 @@ def restore_all(reason="보호 폴더 전체를 백업 시점으로 복원"):
     return restored
 
 
-def main():
-    parser = argparse.ArgumentParser(description="백업에서 보호 폴더 복원")
-    parser.add_argument("--files", nargs="+", metavar="이름",
-                        help="이 파일들만 복원 (생략하면 전체 복원)")
-    args = parser.parse_args()
-
-    if args.files:
-        n = restore_files(args.files)
+def main(files=None):
+    """files 가 있으면 선택 복원, 없으면 전체 복원. 끝나면 검증까지 한다."""
+    if files:
+        n = restore_files(files)
         print(f"[복원] 선택 복원: {n}개 파일을 되돌렸습니다.")
     else:
         n = restore_all()
@@ -209,7 +204,3 @@ def main():
     result = verify()
     print(("[검증 통과] " if result["ok"] else "[검증 실패] ") + result["reason"])
     print("자세한 내용은 log.jsonl 의 recover_* / verify 기록을 보세요.")
-
-
-if __name__ == "__main__":
-    main()
