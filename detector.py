@@ -3,10 +3,11 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진
 
 지금까지 만든 것:
   1단계: ./test_files/ 폴더 감시 → 파일 이벤트 출력·기록
-  2단계: "변경 급증" 신호 + 위험 점수 합산 뼈대   ← 지금
+  2단계: "변경 급증" 신호 + 위험 점수 합산 뼈대
+  3단계: "확장자 일괄 변경" 신호                   ← 지금
 
 앞으로 얹을 것 (2단계에서 만든 점수 틀에 끼워 넣는다):
-  확장자 일괄 변경, 엔트로피 급증, 미끼 파일 변경, 랜섬노트 생성
+  엔트로피 급증, 미끼 파일 변경, 랜섬노트 생성
 """
 
 import json
@@ -35,10 +36,22 @@ WINDOW_SECONDS = 10
 BURST_MIN_FILES = 5    # 이 개수 이하는 사람이 평소에 하는 작업 → 0점
 BURST_MAX_FILES = 20   # 이 개수 이상이면 이 신호의 최고점
 
+# 확장자 일괄 변경 신호의 기준: 윈도우 안에서 "같은 새 확장자"로 바뀐 파일 수
+EXT_MIN_FILES = 2         # 2개 이하 → 0점 (사람도 가끔 하는 일)
+EXT_MAX_FILES = 10        # 처음 보는 확장자: 10개면 최고점
+KNOWN_EXT_MAX_FILES = 3   # 알려진 랜섬웨어 확장자: 3개만 돼도 최고점 (보너스)
+
+# 알려진 랜섬웨어 확장자 목록. 이 목록은 "보너스"일 뿐이다.
+# 목록에 없는 확장자라도 일괄로 바뀌면 점수를 받는다 (행위 기반의 핵심).
+KNOWN_RANSOM_EXTS = {".locked", ".encrypted", ".crypt", ".enc"}
+
 # 신호별 가중치(최고점). 모든 신호를 더한 뒤 100으로 자른다.
-# 지금은 변경 급증만 있고, 나머지는 다음 단계에서 채운다.
+# 공격자가 쉽게 피할 수 있는 신호(확장자)는 낮게, 피할 수 없는 신호(엔트로피)는
+# 높게 준다. 어떤 신호도 혼자서는 임계값(80)에 닿지 못한다 (미끼 파일 제외 예정).
 WEIGHTS = {
-    "burst": 30,
+    "burst": 30,   # 변경 급증
+    "ext": 20,     # 확장자 일괄 변경
+    # "entropy": 35, "note": 20, "canary": 60  ← 다음 단계에서 추가
 }
 
 
@@ -90,6 +103,49 @@ def burst_score(distinct_files):
     return round(WEIGHTS["burst"] * min(ratio, 1.0))
 
 
+def is_temp(name):
+    """
+    워드·엑셀 같은 프로그램이 저장할 때 잠깐 만드는 임시 파일인가?
+    (예: ~$보고서.docx, ~WRL0001.tmp) — 이런 파일의 이름 변경은 정상 동작이므로
+    확장자 신호에서 뺀다. 오탐을 줄이기 위한 장치다.
+    """
+    return name.startswith("~") or name.lower().endswith(".tmp")
+
+
+def ext_score(ext_changes):
+    """
+    확장자 일괄 변경 신호의 점수를 계산한다.
+    ext_changes: (시각, 원래 파일명, 새 확장자) 기록들
+
+    반환값: (점수, 가장 많이 붙은 확장자, 그 파일 수)
+    """
+    # 새 확장자별로 "서로 다른 원본 파일" 묶음을 만든다.
+    # 예: {".locked": {"메모.txt", "견적서_A사.txt"}, ".md": {"업무보고.txt"}}
+    groups = {}
+    for _, original, new_ext in ext_changes:
+        groups.setdefault(new_ext, set()).add(original)
+    if not groups:
+        return 0, None, 0
+
+    # 가장 많은 파일이 바뀐 확장자 하나만 본다.
+    # 랜섬웨어는 모든 파일에 "같은 꼬리표"를 붙이기 때문 — 이게 '일괄'의 의미.
+    # 제각각 다른 확장자로 바뀐 건(사람의 평범한 작업) 점수가 쌓이지 않는다.
+    top_ext, files = max(groups.items(), key=lambda kv: len(kv[1]))
+    n = len(files)
+
+    if n <= EXT_MIN_FILES:
+        return 0, top_ext, n
+    max_files = KNOWN_EXT_MAX_FILES if top_ext in KNOWN_RANSOM_EXTS else EXT_MAX_FILES
+    ratio = (n - EXT_MIN_FILES) / (max_files - EXT_MIN_FILES)
+    return round(WEIGHTS["ext"] * min(ratio, 1.0)), top_ext, n
+
+
+def prune(records, now):
+    """기록장에서 윈도우(WINDOW_SECONDS)보다 오래된 기록을 앞에서부터 버린다."""
+    while records and now - records[0][0] > WINDOW_SECONDS:
+        records.popleft()
+
+
 def total_risk(signals):
     """신호별 점수를 모두 더하고, 100을 넘지 않게 자른다."""
     return min(100, sum(signals.values()))
@@ -114,10 +170,14 @@ class RansomEventHandler(FileSystemEventHandler):
         # deque 는 앞에서 빼고 뒤에 넣는 게 빠른 목록이다.
         # → 오래된 기록을 앞에서부터 버리는 슬라이딩 윈도우에 딱 맞다.
         self.recent = deque()
+        # 확장자 변경 기록장: (시각, 원래 파일명, 새 확장자)
+        self.ext_changes = deque()
         self.last_score = 0     # 직전 위험 점수 (점수가 바뀔 때만 기록하려고)
         self.alerted = False    # 이미 경보를 냈는지 (같은 공격에 경보를 반복하지 않게)
 
     def on_created(self, event):
+        if not event.is_directory:
+            self._check_new_copy(Path(event.src_path).name)
         self._report("생성", event.src_path, event.is_directory)
 
     def on_modified(self, event):
@@ -135,9 +195,32 @@ class RansomEventHandler(FileSystemEventHandler):
         dest = Path(event.dest_path).name
         print(f"[이름변경] {src} → {dest}")
         log_event("monitor", file=dest, reason=f"이름 변경: {src} → {dest}")
+
+        # 확장자 변경 방식 (가): 이름 바꾸기. 바뀌기 전후의 확장자를 비교한다.
+        # Path("메모.txt.locked").suffix → ".locked" (마지막 점 뒤만 본다)
+        old_ext = Path(src).suffix.lower()
+        new_ext = Path(dest).suffix.lower()
+        if old_ext != new_ext and not (is_temp(src) or is_temp(dest)):
+            self.ext_changes.append((time.time(), src, new_ext))
+
         # 바뀌기 전 이름으로 센다. 원래 있던 파일 하나가 공격당한 것이므로,
         # 수정 후 이름 변경을 당해도 같은 파일로 한 번만 세어진다.
         self._analyze(src)
+
+    def _check_new_copy(self, name):
+        """
+        확장자 변경 방식 (나): 새로 쓰고 원본 지우기.
+        "메모.txt.locked" 가 새로 생겼을 때, 마지막 확장자를 떼어 본 이름
+        "메모.txt" 의 원본이 폴더에 있으면 확장자를 바꾼 사본으로 본다.
+
+        한계: 원본을 "먼저" 지우고 사본을 쓰면 원본이 이미 없어서 놓친다.
+        그 경우는 변경 급증·엔트로피 신호가 보완한다.
+        """
+        if is_temp(name):
+            return
+        original = Path(name).stem            # "메모.txt.locked" → "메모.txt"
+        if Path(original).suffix and (WATCH_DIR / original).exists():
+            self.ext_changes.append((time.time(), original, Path(name).suffix.lower()))
 
     def _report(self, kind, path, is_directory):
         # 폴더 자체의 변화는 무시한다. 우리가 보는 건 "파일"에 대한 행위다.
@@ -155,20 +238,30 @@ class RansomEventHandler(FileSystemEventHandler):
         self.recent.append((now, name))
 
         # 윈도우 밖으로 밀려난(WINDOW_SECONDS 보다 오래된) 기록은 버린다.
-        while self.recent and now - self.recent[0][0] > WINDOW_SECONDS:
-            self.recent.popleft()
+        prune(self.recent, now)
+        prune(self.ext_changes, now)
 
         # 이벤트 "개수"가 아니라 "서로 다른 파일 수"를 센다.
         # Windows 는 파일 하나를 저장할 때도 생성·수정 이벤트를 여러 번 보내므로,
         # 이벤트 개수로 세면 실제보다 부풀려진다. set 은 중복을 자동으로 없앤다.
         distinct = len({fname for _, fname in self.recent})
+        ext_points, top_ext, ext_files = ext_score(self.ext_changes)
 
-        signals = {"burst": burst_score(distinct)}
+        signals = {
+            "burst": burst_score(distinct),
+            "ext": ext_points,
+        }
         score = total_risk(signals)
 
         # 점수가 바뀔 때만 detect 를 기록한다. 매 이벤트마다 쓰면 로그가 넘친다.
         if score != self.last_score and score > 0:
-            reason = f"최근 {WINDOW_SECONDS}초간 파일 {distinct}개 변경 (변경 급증 +{signals['burst']})"
+            # 판정 근거: 점수를 받은 신호만 골라 사람이 읽을 수 있게 적는다.
+            parts = []
+            if signals["burst"]:
+                parts.append(f"최근 {WINDOW_SECONDS}초간 파일 {distinct}개 변경 (변경 급증 +{signals['burst']})")
+            if signals["ext"]:
+                parts.append(f"{ext_files}개 파일이 {top_ext} 로 일괄 변경 (확장자 +{signals['ext']})")
+            reason = " / ".join(parts)
             print(f"  ↳ 위험 점수 {score} | {reason}")
             log_event("detect", file=name, risk_score=score, reason=reason)
 
