@@ -19,9 +19,13 @@
 
   "entropy_sample_bytes": 4096,
   "entropy_min_bytes": 512,
-  "entropy_high": 7.0,
+  "entropy_delta": 1.2,
+  "entropy_floor": 5.5,
   "ent_min_files": 1,
   "ent_max_files": 5,
+
+  "culprit_min_gap": 0.5,
+  "culprit_min_write_bytes": 16384,
 
   "log_monitor": true
 }
