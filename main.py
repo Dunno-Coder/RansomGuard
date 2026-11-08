@@ -9,6 +9,7 @@ main.py — RansomGuard 의 유일한 실행 파일
   python main.py recover      백업에서 수동 복원 + 검증
   python main.py verify       피해 0 검증만
   python main.py blocklist    차단 목록 보기 / 해제
+  python main.py sysmon       Sysmon 에 기록 규칙 적용 / 설치 (관리자 터미널에서)
   python main.py check        범인 찾기(Sysmon)가 동작하는지 점검 (관리자 터미널에서)
   python main.py <명령> --help   명령별 옵션 보기
 
@@ -106,7 +107,7 @@ def cmd_check(args):
         print(f"2. Sysmon 서비스: {service['name']} ({service['status']})")
         ok &= service["status"] == "running"
     else:
-        print("2. Sysmon 서비스: 없음 ← README 의 Sysmon 설치를 먼저 하세요")
+        print("2. Sysmon 서비스: 없음 ← python main.py sysmon --exe <Sysmon64.exe 경로> 로 설치하세요")
         return 1
 
     finder = CulpritFinder()
@@ -127,7 +128,7 @@ def cmd_check(args):
         return 1
     print(f"4. 최근 {minutes}분 test_files 파일 기록: {len(records)}건")
     if not records:
-        print("   ← 기록이 없습니다. sysmon_config.xml 이 적용됐는지 확인하세요 (README 참고)")
+        print("   ← 기록이 없습니다. python main.py sysmon 으로 기록 규칙을 적용하세요")
         return 1
 
     # 범인 찾기와 같은 기준(서로 다른 파일 수)으로 프로세스별 순위를 보여 준다
@@ -146,6 +147,26 @@ def cmd_check(args):
     print("→ 여기까지 나오면 범인 찾기에 필요한 기록은 정상입니다." if ok else
           "→ 위에서 ← 표시된 문제를 먼저 해결하세요.")
     return 0 if ok else 1
+
+
+def cmd_sysmon(args):
+    """범인 찾기에 필요한 기록 규칙을 Sysmon 에 적용한다 (관리자 터미널에서)."""
+    from ransomguard import sysmon_setup
+    from ransomguard.detector import is_admin
+    if args.show:
+        print(sysmon_setup.build_rules())   # 적용하지 않고 규칙만 보여 준다
+        return 0
+    if not is_admin():
+        print("관리자 권한이 필요합니다. 관리자 터미널에서 다시 실행하세요.")
+        return 1
+    try:
+        code = sysmon_setup.apply(args.exe)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    print("[Sysmon] 완료 — python main.py check 로 확인하세요." if code == 0 else
+          f"[Sysmon] 실패 (종료 코드 {code}) — 위 Sysmon 메시지를 확인하세요.")
+    return code
 
 
 def build_parser():
@@ -184,6 +205,12 @@ def build_parser():
 
     p = sub.add_parser("verify", help="피해 0 검증만 (아무것도 바꾸지 않음)")
     p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("sysmon", help="Sysmon 에 기록 규칙 적용 / 설치 (관리자 터미널에서)")
+    p.add_argument("--exe", type=Path, default=None,
+                   help="Sysmon 이 아직 없을 때: 내려받은 Sysmon64.exe 경로")
+    p.add_argument("--show", action="store_true", help="적용하지 않고 규칙만 보여 주기")
+    p.set_defaults(func=cmd_sysmon)
 
     p = sub.add_parser("check", help="범인 찾기(Sysmon)가 동작하는지 점검 (관리자 터미널에서)")
     p.add_argument("--minutes", type=int, default=30, help="최근 몇 분의 기록을 볼지 (기본 30)")

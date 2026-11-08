@@ -18,6 +18,7 @@ ransomguard — 랜섬웨어 행위 기반 탐지·차단·복구 시스템의 �
     detector.py  폴더 감시 → 신호 수집 → 점수 → 경보 → 대응 연결
     signals.py   신호 4가지(변경률·엔트로피·확장자·미끼)의 점수 계산
     culprit.py   범인 프로세스 찾기 (Sysmon 기록 기반)
+    sysmon_setup.py  Sysmon 에 기록 규칙 적용 (python main.py sysmon)
   [2. 차단]
     blocker.py   공격 프로세스 종료 + 재실행 방지 + 차단 목록 관리
   [3. 복구]

@@ -5,3 +5,5 @@ test_files/
 .venv/
 backup_vault/
 blocked_processes.json
+blocked_processes.*.broken
+blocked_processes.tmp

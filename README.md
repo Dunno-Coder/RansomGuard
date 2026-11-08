@@ -19,13 +19,16 @@ pip install -r requirements.txt
 범인 프로세스는 Sysmon 기록으로 찾습니다. **Sysmon이 없으면 탐지·경보는 되지만 차단과 자동 복원은 일어나지 않습니다.**
 
 1. [Sysmon](https://learn.microsoft.com/sysinternals/downloads/sysmon)을 내려받아 압축을 풉니다.
-2. **관리자** PowerShell에서 그 폴더로 이동해 설치합니다.
-   ```powershell
-   .\Sysmon64.exe -accepteula -i <프로젝트 경로>\sysmon_config.xml
+2. **관리자** 터미널에서 설치 + 기록 규칙 적용:
+   ```bash
+   python main.py sysmon --exe <압축 푼 폴더>\Sysmon64.exe
    ```
+   이미 Sysmon이 설치된 PC라면 `--exe` 없이 `python main.py sysmon` (규칙만 갱신).
 3. 확인: **관리자** 터미널에서 `python main.py check` — 1~5단계가 모두 정상으로 나오면 됩니다.
 
-`sysmon_config.xml`은 `test_files` 안의 파일 생성·덮어쓰기(이벤트 11)와 삭제(이벤트 26)만 기록합니다.
+기록 규칙은 `test_files` 안의 파일 생성·덮어쓰기(이벤트 11)와 삭제(이벤트 26)만 남깁니다.
+규칙은 `ransomguard/sysmon_setup.py` 안에 있고, 적용할 때만 임시 파일로 만들었다가 바로 지웁니다
+(`python main.py sysmon --show`로 내용 확인).
 Sysmon 기록은 관리자만 읽을 수 있으므로 `python main.py run`도 **관리자 터미널**에서 실행합니다.
 
 ## 사용법
@@ -40,6 +43,7 @@ Sysmon 기록은 관리자만 읽을 수 있으므로 `python main.py run`도 **
 | `python main.py recover` | 수동 복원 + 검증 (`--files 이름 ...`으로 선택 복원) |
 | `python main.py verify` | 피해 0 검증만 |
 | `python main.py blocklist` | 차단 목록 보기 (`--unblock 번호`로 오탐 해제) |
+| `python main.py sysmon` | Sysmon에 기록 규칙 적용 / 설치 (관리자 터미널) |
 | `python main.py check` | 범인 찾기(Sysmon)가 동작하는지 점검 (관리자 터미널) |
 
 명령별 옵션은 `python main.py <명령> --help`.
@@ -66,9 +70,8 @@ python main.py attack
 ```
 main.py                 실행 파일 (유일한 입구)
 config.json             설정값 (임계값, 가중치 등)
-sysmon_config.xml       Sysmon 설정
 ransomguard/            부품 — 구성 설명은 ransomguard/__init__.py
-  detector.py signals.py culprit.py      1. 탐지
+  detector.py signals.py culprit.py      1. 탐지 (sysmon_setup.py: Sysmon 기록 규칙)
   blocker.py                             2. 차단
   backup.py recover.py verify.py         3. 복구
   config.py logger.py                    공통

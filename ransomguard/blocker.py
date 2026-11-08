@@ -84,11 +84,35 @@ def _target_file(proc):
 
 
 def _load_entries():
-    """차단 목록 파일을 읽는다. 없으면 빈 목록."""
-    if cfg.BLOCKLIST_FILE.exists():
+    """
+    차단 목록 파일을 읽는다. 없으면 빈 목록.
+
+    파일이 비었거나 깨져 있으면?
+      방어 시스템 전체가 멈추면 안 된다. 차단 목록은 "부가 기능(재실행 방지)"의 기록일 뿐인데,
+      이것 때문에 탐지·차단·복구까지 못 켜지면 그게 더 큰 피해다.
+      그래서 깨진 파일은 지우지 않고 옆에 따로 보관(.broken)해 두고, 빈 목록으로 시작한다.
+      (보관하는 이유: 무엇이 들어 있었는지 나중에 사람이 확인할 수 있게)
+    """
+    if not cfg.BLOCKLIST_FILE.exists():
+        return []
+    try:
         with cfg.BLOCKLIST_FILE.open(encoding="utf-8") as f:
-            return json.load(f)
-    return []
+            entries = json.load(f)
+        if not isinstance(entries, list):
+            raise ValueError("목록 형식이 아님")
+        return entries
+    except (OSError, ValueError) as exc:     # json 오류(JSONDecodeError)도 ValueError 의 한 종류
+        broken = cfg.BLOCKLIST_FILE.with_name(
+            f"{cfg.BLOCKLIST_FILE.stem}.{datetime.now():%Y%m%d_%H%M%S}.broken")
+        try:
+            os.replace(cfg.BLOCKLIST_FILE, broken)
+            where = f"{broken.name} 로 옮겨 둠"
+        except OSError:
+            where = "옮기지 못함"
+        reason = f"차단 목록 파일을 읽을 수 없어 빈 목록으로 시작 ({exc}) — 원래 파일은 {where}"
+        print(f"[경고] {reason}")
+        log_event("block", reason=reason)
+        return []
 
 
 def _save_entries(entries):
