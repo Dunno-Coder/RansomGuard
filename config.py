@@ -96,6 +96,12 @@ WEIGHTS = {
 #   SYSMON_POLL_SECONDS / SYSMON_LOOKBACK_SECONDS / SYSMON_MAX_RECORDS
 #   바꾸고 싶으면 여기에 같은 이름으로 적으면 culprit.py 가 그 값을 쓴다.
 
+# watchdog 이 이벤트를 모아서 넘겨주기 전에 기다리는 시간(초).
+# watchdog 7.x(Windows)는 "새 이벤트가 이 시간 동안 안 들어올 때까지" 계속 모았다가
+# 한꺼번에 넘긴다. 기본값 1.0초로 두면 파일이 계속 바뀌는 동안(=공격 중) 이벤트가
+# 탐지 엔진에 늦게 도착한다. 실측: 기본값 평균 2.4초 지연 → 0.01초로 줄이면 0.02초.
+OBSERVER_TIMEOUT = 0.01
+
 # 파일 이벤트 하나하나(monitor)를 화면과 로그에 남길지.
 # 파일 1000개 실험에서는 수천 줄이 쌓이므로 --quiet 로 끌 수 있다.
 LOG_MONITOR = True

@@ -353,7 +353,8 @@ def main():
         print("먼저 'python setup_test_files.py' 를 실행하세요.")
         return
 
-    observer = Observer()
+    # timeout 을 짧게 줘야 공격 중에도 이벤트가 바로 도착한다 (config.OBSERVER_TIMEOUT 설명 참고)
+    observer = Observer(timeout=cfg.OBSERVER_TIMEOUT)
     # recursive=True: test_files 안의 하위 폴더까지 감시.
     # 감시 범위는 WATCH_DIR 하나로 고정 — 다른 폴더는 절대 보지 않는다.
     observer.schedule(RansomEventHandler(), str(cfg.WATCH_DIR), recursive=True)
