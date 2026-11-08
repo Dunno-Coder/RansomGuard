@@ -14,7 +14,7 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진
 import json
 import math
 import time
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
@@ -162,11 +162,11 @@ def shannon_entropy(data):
     """
     if not data:
         return 0.0
-    counts = [0] * 256
-    for b in data:
-        counts[b] += 1
+    # Counter 는 각 바이트 값이 몇 번 나왔는지 세어 준다.
+    # 파이썬 for 문으로 한 바이트씩 세는 것보다 훨씬 빠르다 (파일 1000개 기준선 측정 시 중요).
+    counts = Counter(data).values()
     total = len(data)
-    return -sum((c / total) * math.log2(c / total) for c in counts if c)
+    return -sum((c / total) * math.log2(c / total) for c in counts)
 
 
 def file_entropy(path):
