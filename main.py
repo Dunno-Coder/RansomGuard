@@ -125,9 +125,13 @@ def cmd_check(args):
     except Exception as exc:
         ui.step(4, False, "test_files 기록", "해석 실패", str(exc))
         return 1
-    ui.step(4, bool(records), "test_files 기록", f"최근 {minutes}분 {len(records)}건",
-            None if records else "기록이 없습니다. python main.py sysmon 으로 기록 규칙을 적용하세요.")
+    ui.step(4, bool(records), "test_files 기록", f"최근 {minutes}분 {len(records)}건")
     if not records:
+        # Sysmon 규칙은 적용한 뒤에 일어난 일만 기록한다. 규칙이 정상이어도
+        # 그동안 test_files 의 파일을 아무도 건드리지 않았으면 0건이 나온다.
+        ui.note(f"최근 {minutes}분 동안 test_files 의 파일이 생성·삭제되지 않았으면 0건이 정상입니다.")
+        ui.note("python main.py setup 으로 파일을 새로 만든 뒤 다시 check 하세요.")
+        ui.note("그래도 0건이면 python main.py sysmon 으로 기록 규칙을 다시 적용하세요.")
         return 1
 
     # 범인 찾기와 같은 기준(서로 다른 파일 수)으로 프로세스별 순위를 보여 준다
