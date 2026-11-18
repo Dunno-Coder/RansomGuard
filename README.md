@@ -77,7 +77,6 @@ python main.py attack
   * `feat: Sysmon 이벤트 기반 공격 프로세스 강제 종료 구현`
   * `tune: 엔트로피 변화량 임계값 +1.2로 조정`
   * `fix: watchdog 이벤트 버퍼링 지연 0.01초로 단축`
-  * 
 ## 폴더 구성
 
 ```
