@@ -74,9 +74,9 @@ python main.py attack
 
 * **타입:** `feat`(기능 추가), `fix`(버그 수정), `refactor`(구조 개선), `tune`(임계값·가중치 조정), `docs`(문서), `chore`(설정·패키지)
 * **예시:**
-  * `feat(blocker): Sysmon 이벤트 기반 공격 프로세스 강제 종료 구현`
-  * `tune(signals): 엔트로피 변화량 임계값 +1.2로 조정`
-  * `fix(detector): watchdog 이벤트 버퍼링 지연 0.01초로 단축`
+  * `feat: Sysmon 이벤트 기반 공격 프로세스 강제 종료 구현`
+  * `tune: 엔트로피 변화량 임계값 +1.2로 조정`
+  * `fix: watchdog 이벤트 버퍼링 지연 0.01초로 단축`
   * 
 ## 폴더 구성
 
