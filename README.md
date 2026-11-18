@@ -66,7 +66,18 @@ python main.py attack
 `[경고] 관리자 권한이 아닙니다`가 보이면 차단이 되지 않으니 관리자 터미널에서 다시 켜세요.
 `log.jsonl`에 `alert` → `block` → `recover_done` → `verify(risk_score 0)` 순서로 찍히면 성공입니다.
 차단되면 터미널 2의 공격기가 중간에 종료되고, "끝까지 실행됨"이 나오면 막지 못한 것입니다.
+## PR 제목 형식
 
+```text
+<타입>(<범위>): <주요 작업 내용 요약>
+```
+
+* **타입:** `feat`(기능 추가), `fix`(버그 수정), `refactor`(구조 개선), `tune`(임계값·가중치 조정), `docs`(문서), `chore`(설정·패키지)
+* **예시:**
+  * `feat(blocker): Sysmon 이벤트 기반 공격 프로세스 강제 종료 구현`
+  * `tune(signals): 엔트로피 변화량 임계값 +1.2로 조정`
+  * `fix(detector): watchdog 이벤트 버퍼링 지연 0.01초로 단축`
+  * 
 ## 폴더 구성
 
 ```
