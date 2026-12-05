@@ -6,8 +6,13 @@ main.py — RansomGuard 의 유일한 실행 파일
   python main.py setup        시험용 더미 파일 만들기
   python main.py attack       가짜 랜섬웨어 실행 (다른 터미널에서, 방어를 켠 뒤)
   python main.py backup       지금 상태를 수동으로 백업
+  python main.py vault-unlock 백업 보관소(backup_vault/) ACL 잠금 해제 (수동 정리용)
+  python main.py test-vault-acl 백업 보관소 ACL 자가 레드티밍 테스트 (T1490 차단 검증)
   python main.py recover      백업에서 수동 복원 + 검증
   python main.py verify       피해 0 검증만
+  python main.py verify-log   log.jsonl 감사 로그 무결성 검증
+  python main.py benchmark    임계값 민감도·오탐률·피해 반경 자동 벤치마크
+  python main.py ablation     피처별 기여도 측정 Ablation Study (임계값 80 고정)
   python main.py blocklist    차단 목록 보기 / 해제
   python main.py sysmon       Sysmon 에 기록 규칙 적용 / 설치 (관리자 터미널에서)
   python main.py check        범인 찾기(Sysmon)가 동작하는지 점검 (관리자 터미널에서)
@@ -44,7 +49,12 @@ def cmd_attack(args):
     # 공격기는 "별도 프로세스"로 실행한다. 이 프로세스(main.py) 안에서 돌리면
     # 차단 모듈이 범인을 main.py 로 기록해, 이후 main.py 실행이 전부 막히게 된다.
     script = Path(__file__).resolve().parent / "ransomguard" / "testing" / "attack_sim.py"
-    return subprocess.run([sys.executable, str(script), "--delay", str(args.delay)]).returncode
+    cmd = [sys.executable, str(script), "--delay", str(args.delay)]
+    if args.evade_canary:
+        cmd.append("--evade-canary")
+    if args.partial:
+        cmd.append("--partial")
+    return subprocess.run(cmd).returncode
 
 
 def cmd_backup(args):
@@ -55,7 +65,27 @@ def cmd_backup(args):
         ui.event("fail", "백업 거부", f"보호 폴더가 이미 공격받은 흔적: {exc}")
         ui.note(f"{exc.kept} — 시험 중이었다면 python main.py recover 로 복원하거나 setup 으로 새로 만드세요.")
         return 1
-    ui.event("ok", "백업", f"{n}개 파일 → {cfg.SNAPSHOT_DIR.relative_to(cfg.BASE_DIR)}")
+    ui.event("ok", "백업", f"{n}개 파일 → {cfg.SNAPSHOT_DIR.relative_to(cfg.BASE_DIR)} (ACL 잠금 적용)")
+
+
+def cmd_vault_unlock(args):
+    from ransomguard import backup, ui
+    unlocked = backup.unlock_vault()
+    if unlocked:
+        ui.event("ok", "잠금 해제", f"ACL 해제 완료: {', '.join(unlocked)}")
+    else:
+        ui.event("info", "잠금 해제", "해제할 백업 대상이 없습니다")
+    return 0
+
+
+def cmd_test_vault_acl(args):
+    from ransomguard import backup, ui
+    result = backup.test_vault_acl()
+    if result["ok"]:
+        ui.event("ok", "레드티밍 통과", f"backup_vault/snapshot/{result['target']} 덮어쓰기·삭제 모두 OS ACL 로 차단됨")
+        return 0
+    ui.event("fail", "레드티밍 실패", f"차단 미흡 (덮어쓰기={result['overwrite_blocked']}, 삭제={result['delete_blocked']}, 읽기={result['readable']})")
+    return 1
 
 
 def cmd_recover(args):
@@ -71,9 +101,42 @@ def cmd_verify(args):
     return 0 if result["ok"] else 1
 
 
+def cmd_verify_log(args):
+    from ransomguard import ui
+    from ransomguard.logger import verify_log_chain
+    result = verify_log_chain()
+    if result["ok"]:
+        ui.event("ok", "VERIFIED", f"총 {result['total']}건의 감사 로그 무결성 검증 통과")
+        return 0
+    ui.event("fail", "TAMPERED", f"최초 변조 라인: {result['tampered_line']}번 줄 ({result['reason']})")
+    return 1
+
+
+def cmd_benchmark(args):
+    from ransomguard.testing import benchmark
+    benchmark.main(
+        thresholds=args.thresholds,
+        file_count=args.count,
+        delay=args.delay,
+        benign_count=args.benign_count,
+        repeats=args.repeats,
+    )
+
+
+def cmd_ablation(args):
+    from ransomguard.testing import benchmark
+    benchmark.run_ablation(
+        threshold=args.threshold,
+        file_count=args.count,
+        delay=args.delay,
+        benign_count=args.benign_count,
+        repeats=args.repeats,
+    )
+
+
 def cmd_blocklist(args):
     from ransomguard import blocker
-    blocker.manage(args.unblock)
+    blocker.manage(args.unblock, clear=args.clear)
 
 
 def cmd_check(args):
@@ -202,10 +265,20 @@ def build_parser():
     p = sub.add_parser("attack", help="가짜 랜섬웨어 실행 (test_files/ 만 망가뜨림)")
     p.add_argument("--delay", type=float, default=0.15,
                    help="파일 하나를 망가뜨린 뒤 쉬는 시간(초), 기본 0.15 / 0 이면 최대 속도")
+    p.add_argument("--evade-canary", action="store_true",
+                   help="미끼 파일(canary)을 건드리지 않고 일반 파일만 암호화")
+    p.add_argument("--partial", action="store_true",
+                   help="앞 4KB 헤더만 무작위 바이트로 덮어쓰는 부분 암호화 모드")
     p.set_defaults(func=cmd_attack)
 
-    p = sub.add_parser("backup", help="지금 test_files/ 를 수동으로 백업")
+    p = sub.add_parser("backup", help="지금 test_files/ 를 수동으로 백업 (완료 후 ACL 잠금)")
     p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("vault-unlock", help="backup_vault/ 의 OS ACL 잠금 해제 (수동 정리용)")
+    p.set_defaults(func=cmd_vault_unlock)
+
+    p = sub.add_parser("test-vault-acl", help="잠긴 backup_vault/ 에 덮어쓰기·삭제를 시도해 T1490 ACL 차단을 검증")
+    p.set_defaults(func=cmd_test_vault_acl)
 
     p = sub.add_parser("recover", help="백업에서 복원 + 피해 0 검증")
     p.add_argument("--files", nargs="+", metavar="이름",
@@ -214,6 +287,35 @@ def build_parser():
 
     p = sub.add_parser("verify", help="피해 0 검증만 (아무것도 바꾸지 않음)")
     p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("verify-log", help="log.jsonl 감사 로그의 해시 체인 무결성 검증")
+    p.set_defaults(func=cmd_verify_log)
+
+    p = sub.add_parser("benchmark", help="임계값 민감도·오탐률·피해 반경 벤치마크 실행")
+    p.add_argument("--count", type=int, default=1000,
+                   help="더미 파일 개수 (기본 1000)")
+    p.add_argument("--thresholds", type=int, nargs="+", default=[40, 50, 60, 70, 80, 90],
+                   help="측정할 경보 임계값 목록 (기본: 40 50 60 70 80 90)")
+    p.add_argument("--delay", type=float, default=0.025,
+                   help="시뮬레이터 작업 간 지연 시간(초), 기본 0.025")
+    p.add_argument("--benign-count", type=int, default=50,
+                   help="정상 대량 작업 대상 파일 수 (기본 50)")
+    p.add_argument("--repeats", type=int, default=3,
+                   help="시나리오별 반복 측정 횟수 (기본 3)")
+    p.set_defaults(func=cmd_benchmark)
+
+    p = sub.add_parser("ablation", help="피처별 기여도 측정 Ablation Study (임계값 80 고정)")
+    p.add_argument("--threshold", type=int, default=80,
+                   help="고정 경보 임계값 (기본 80)")
+    p.add_argument("--count", type=int, default=1000,
+                   help="더미 파일 개수 (기본 1000)")
+    p.add_argument("--delay", type=float, default=0.025,
+                   help="시뮬레이터 작업 간 지연 시간(초), 기본 0.025")
+    p.add_argument("--benign-count", type=int, default=50,
+                   help="정상 대량 작업 대상 파일 수 (기본 50)")
+    p.add_argument("--repeats", type=int, default=3,
+                   help="시나리오별 반복 측정 횟수 (기본 3)")
+    p.set_defaults(func=cmd_ablation)
 
     p = sub.add_parser("sysmon", help="Sysmon 에 기록 규칙 적용 / 설치 (관리자 터미널에서)")
     p.add_argument("--exe", type=Path, default=None,
@@ -225,8 +327,9 @@ def build_parser():
     p.add_argument("--minutes", type=int, default=30, help="최근 몇 분의 기록을 볼지 (기본 30)")
     p.set_defaults(func=cmd_check)
 
-    p = sub.add_parser("blocklist", help="차단 목록 보기 / 오탐 해제")
+    p = sub.add_parser("blocklist", help="차단 목록 보기 / 오탐 해제 / 전체 초기화")
     p.add_argument("--unblock", type=int, metavar="번호", help="이 번호의 차단 해제")
+    p.add_argument("--clear", action="store_true", help="차단 목록 전체 초기화")
     p.set_defaults(func=cmd_blocklist)
 
     # --debug 는 명령 앞(python main.py --debug run)과 뒤(python main.py run --debug) 어디에 써도 되게 한다.

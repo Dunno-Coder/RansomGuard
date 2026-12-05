@@ -38,14 +38,23 @@ from .culprit import CulpritFinder
 from .logger import log_event
 from .recover import restore_all
 from .verify import verify
-from .signals import (burst_score, entropy_score, ext_score, file_entropy,
-                     find_note_evidence, is_entropy_jump, is_temp, prune,
-                     total_risk)
+from .signals import (ENTROPY_MODE_HEADER, burst_score, detect_entropy_jump,
+                      entropy_score, ext_score, file_entropy_profile,
+                      find_note_evidence, is_temp, prune, total_risk)
 
 
 # ---------------------------------------------------------------------------
 # 파일 이벤트 처리기
 # ---------------------------------------------------------------------------
+def _rel_key(path):
+    """WATCH_DIR 기준 상대 경로(POSIX '/' 구분)를 돌려준다. 범위 밖이면 파일명."""
+    p = Path(path)
+    try:
+        return p.resolve().relative_to(cfg.WATCH_DIR.resolve()).as_posix()
+    except ValueError:
+        return p.name
+
+
 class RansomEventHandler(FileSystemEventHandler):
     """
     watchdog 이 "파일에 무슨 일이 생겼다"고 알려줄 때 호출되는 함수 모음.
@@ -68,25 +77,31 @@ class RansomEventHandler(FileSystemEventHandler):
         self.recent = deque()
         # 확장자 변경 기록장: (시각, 원래 파일명, 새 확장자)
         self.ext_changes = deque()
-        # 엔트로피 급증 기록장: (시각, 원래 파일명)
+        # 엔트로피 급증 기록장: (시각, 원래 파일명, entropy_mode)
         self.entropy_jumps = deque()
-        # 기준선(baseline): 감시 시작 시점의 파일별 엔트로피.
-        # "높은가"가 아니라 "평소보다 급격히 높아졌는가"를 보기 위해 필요하다.
+        # 기준선(baseline): 감시 시작 시점의 파일별 엔트로피({"full": ..., "head": ...}).
+        # 하위 폴더 동명 파일 충돌을 막기 위해 WATCH_DIR 기준 상대 경로를 키로 쓴다.
         self.baseline = {}
-        # 감시 시작 때 이미 있던 파일들. 랜섬노트는 "새로 생긴" 파일만 검사한다.
+        # 감시 시작 때 이미 있던 파일들(상대 경로). 랜섬노트는 "새로 생긴" 파일만 검사한다.
         self.initial_files = set()
         for p in cfg.WATCH_DIR.rglob("*"):
             if p.is_file():
-                self.initial_files.add(p.name)
-                e = file_entropy(p)
-                if e is not None:
-                    self.baseline[p.name] = e
+                rel = _rel_key(p)
+                self.initial_files.add(rel)
+                prof = file_entropy_profile(p)
+                if prof is not None:
+                    self.baseline[rel] = prof
         # 이미 기록한 랜섬노트 (같은 노트를 여러 번 기록하지 않게)
         self.notes_found = set()
         # 미끼 파일이 건드려진 기록장: (시각, 미끼 파일 이름, 무슨 일이 있었나)
         self.canary_hits = deque()
         self.last_score = 0     # 직전 위험 점수 (점수가 바뀔 때만 기록하려고)
         self.alerted = False    # 이미 경보를 냈는지 (같은 공격에 경보를 반복하지 않게)
+        self.alert_seq = 0      # 경보 세대 카운터 (이전 실패 쿨다운 타이머가 새 경보를 덮어쓰지 않게)
+        self.last_entropy_mode = None
+        self._alert_thread = None
+        # watchdog, AlertResponder, AlertCooldown 스레드 간 공유 상태 보호용 락
+        self._state_lock = threading.Lock()
         # 복원 중에는 이벤트를 무시한다. 복원도 파일을 대량으로 바꾸고 미끼 파일까지 되돌리므로,
         # 무시하지 않으면 "복원 작업"을 "공격"으로 오인해 경보를 또 낸다.
         self.paused = False
@@ -107,20 +122,37 @@ class RansomEventHandler(FileSystemEventHandler):
 
     def dispatch(self, event):
         # watchdog 이 on_created 등을 부르기 전에 거치는 입구. 여기서 한 번에 거른다.
-        if self.paused:
-            return
+        with self._state_lock:
+            if self.paused:
+                return
         super().dispatch(event)
+
+    def set_paused(self, paused):
+        """복원 중 이벤트 무시 상태를 스레드 안전하게 전환한다."""
+        with self._state_lock:
+            self.paused = bool(paused)
+
+    def release_alert_if_seq(self, expected_seq):
+        """예약 시점과 세대(alert_seq)가 같고 일시정지(복원) 중이 아닐 때만 alerted 를 해제한다."""
+        with self._state_lock:
+            if self.alert_seq == expected_seq and not self.paused:
+                self.alerted = False
+                return True
+            return False
 
     def reset(self):
         """복원이 끝난 뒤 공격 때 쌓인 기록을 비우고, 다음 공격을 처음부터 다시 판단한다."""
-        for records in (self.recent, self.ext_changes, self.entropy_jumps, self.canary_hits):
-            records.clear()
-        self.last_score = 0
-        self.alerted = False
+        with self._state_lock:
+            for records in (self.recent, self.ext_changes, self.entropy_jumps, self.canary_hits):
+                records.clear()
+            self.last_score = 0
+            self.alerted = False
+            self.last_entropy_mode = None
+            self.alert_seq += 1
 
     def on_created(self, event):
         if not event.is_directory:
-            self._check_new_copy(Path(event.src_path).name)
+            self._check_new_copy(event.src_path)
         self._report("생성", event.src_path, event.is_directory)
 
     def on_modified(self, event):
@@ -134,101 +166,112 @@ class RansomEventHandler(FileSystemEventHandler):
         # 랜섬웨어의 확장자 변경(.txt → .locked)이 바로 여기로 들어온다.
         if event.is_directory:
             return
-        src = Path(event.src_path).name
-        dest = Path(event.dest_path).name
+        src_rel = _rel_key(event.src_path)
+        dest_rel = _rel_key(event.dest_path)
+        src_name = Path(event.src_path).name
+        dest_name = Path(event.dest_path).name
         if cfg.LOG_MONITOR:
-            log_event("monitor", file=dest, reason=f"이름 변경: {src} → {dest}")
+            log_event("monitor", file=dest_rel, reason=f"이름 변경: {src_rel} → {dest_rel}")
 
         # 확장자 변경 방식 (가): 이름 바꾸기. 바뀌기 전후의 확장자를 비교한다.
         # Path("메모.txt.locked").suffix → ".locked" (마지막 점 뒤만 본다)
-        old_ext = Path(src).suffix.lower()
-        new_ext = Path(dest).suffix.lower()
-        if old_ext != new_ext and not (is_temp(src) or is_temp(dest)):
-            self.ext_changes.append((time.time(), src, new_ext))
+        old_ext = Path(src_name).suffix.lower()
+        new_ext = Path(dest_name).suffix.lower()
+        if old_ext != new_ext and not (is_temp(src_name) or is_temp(dest_name)):
+            with self._state_lock:
+                self.ext_changes.append((time.time(), src_rel, new_ext))
 
-        # 이름이 바뀐 파일의 내용도 확인한다 (기준선은 원래 이름으로 찾는다)
-        jump = self._check_entropy(event.dest_path, original=src)
-        self._show_file(src, _jump_text(src, jump) if jump else f"{src} → {dest}")
-        self._check_canary(src, f"이름 변경 → {dest}")
+        # 이름이 바뀐 파일의 내용도 확인한다 (기준선은 원래 상대 경로로 찾는다)
+        jump = self._check_entropy(event.dest_path, original=src_rel)
+        self._show_file(src_rel, _jump_text(src_rel, jump) if jump else f"{src_rel} → {dest_rel}")
+        self._check_canary(src_name, f"이름 변경 → {dest_name}")
 
-        # 바뀌기 전 이름으로 센다. 원래 있던 파일 하나가 공격당한 것이므로,
+        # 바뀌기 전 상대 경로로 센다. 원래 있던 파일 하나가 공격당한 것이므로,
         # 수정 후 이름 변경을 당해도 같은 파일로 한 번만 세어진다.
-        self._analyze(src)
+        self._analyze(src_rel)
 
     def _check_entropy(self, path, original=None):
         """
-        파일 내용의 엔트로피가 기준선보다 크게 뛰었는지(변화량) 확인한다.
-        처음 급증한 경우 (이전 값, 지금 값) 을 돌려준다. 아니면 None.
+        파일 내용의 전체 엔트로피와 앞 4KB 헤더 엔트로피가 기준선보다 크게 뛰었는지 확인한다.
+        처음 급증한 경우 detect_entropy_jump() 결과 dict 를 돌려준다. 아니면 None.
 
         왜 기준선과 비교하나?
           zip·jpg 같은 압축 파일은 원래부터 엔트로피가 높다. "높은 파일"을 모두
           잡으면 사진 폴더만 열어도 오탐이 난다. 원래보다 크게 오른 경우만 세면
           이런 오탐을 피할 수 있다. (압축 파일은 이미 8에 가까워 더 오를 수 없다)
         """
-        name = Path(path).name
-        if is_temp(name):
+        p = Path(path)
+        if is_temp(p.name):
             return
-        # 기준선 찾기: 같은 이름 → 없으면 원래 이름(이름 변경) →
-        # 없으면 마지막 확장자를 뗀 이름("메모.txt.locked" → "메모.txt")
-        original = original or name
+        rel = _rel_key(p)
+        # 기준선 찾기: 같은 상대 경로 → 없으면 원래 상대 경로(이름 변경) →
+        # 없으면 마지막 확장자를 뗀 상대 경로("sub/메모.txt.locked" → "sub/메모.txt")
+        original = original or rel
         before = self.baseline.get(original)
         if before is None:
-            original = Path(name).stem
-            before = self.baseline.get(original)
-        after = file_entropy(path)
+            orig_rel = Path(rel).with_name(Path(rel).stem).as_posix()
+            before = self.baseline.get(orig_rel)
+            if before is not None:
+                original = orig_rel
+        after = file_entropy_profile(p)
         if after is None:
             return
         if before is None:
             # 비교할 기준이 없는 새 파일(다운로드한 zip 등)은 세지 않는다.
             # 대신 기준선에 등록해서 다음 변경부터 비교한다.
-            self.baseline[name] = after
+            self.baseline[rel] = after
             return
-        if is_entropy_jump(before, after):
+        jump = detect_entropy_jump(before, after)
+        if jump is not None:
             # 같은 파일에 수정 이벤트가 여러 번 와도 "처음 급증"만 화면에 알리도록 돌려준다
-            first = original not in {o for _, o in self.entropy_jumps}
-            self.entropy_jumps.append((time.time(), original))
+            with self._state_lock:
+                first = original not in {item[1] for item in self.entropy_jumps}
+                self.entropy_jumps.append((time.time(), original, jump["mode"]))
             # 급증한 파일은 기준선을 갱신하지 않는다 (원래 값을 기억해 둬야 이후에도 비교 가능)
-            return (before, after) if first else None
+            return jump if first else None
         else:
             # 정상적인 수정이면 기준선을 새 값으로 갱신한다
             self.baseline[original] = after
 
-    def _check_new_copy(self, name):
+    def _check_new_copy(self, path):
         """
         확장자 변경 방식 (나): 새로 쓰고 원본 지우기.
         "메모.txt.locked" 가 새로 생겼을 때, 마지막 확장자를 떼어 본 이름
-        "메모.txt" 의 원본이 폴더에 있으면 확장자를 바꾼 사본으로 본다.
+        "메모.txt" 의 원본이 같은 폴더에 있으면 확장자를 바꾼 사본으로 본다.
 
         한계: 원본을 "먼저" 지우고 사본을 쓰면 원본이 이미 없어서 놓친다.
         그 경우는 변경 급증·엔트로피 신호가 보완한다.
         """
-        if is_temp(name):
+        p = Path(path)
+        if is_temp(p.name):
             return
-        original = Path(name).stem            # "메모.txt.locked" → "메모.txt"
-        if Path(original).suffix and (cfg.WATCH_DIR / original).exists():
-            self.ext_changes.append((time.time(), original, Path(name).suffix.lower()))
+        original_path = p.with_name(p.stem)   # "sub/메모.txt.locked" → "sub/메모.txt"
+        if original_path.suffix and original_path.exists():
+            with self._state_lock:
+                self.ext_changes.append((time.time(), _rel_key(original_path), p.suffix.lower()))
 
     def _report(self, kind, path, is_directory):
         # 폴더 자체의 변화는 무시한다. 우리가 보는 건 "파일"에 대한 행위다.
         # (Windows 는 파일이 바뀌면 그 폴더에도 '수정' 이벤트를 함께 보낸다)
         if is_directory:
             return
+        rel = _rel_key(path)
         name = Path(path).name
         if cfg.LOG_MONITOR:
-            log_event("monitor", file=name, reason=f"파일 {kind}")
+            log_event("monitor", file=rel, reason=f"파일 {kind}")
         jump = self._check_entropy(path) if kind in ("생성", "수정") else None
         # 화면에는 "눈여겨볼 변화"만 파일당 한 줄 보여 준다. 평범한 수정은 생략 (log.jsonl 에는 전부 남음)
         if jump:
-            self._show_file(name, _jump_text(name, jump))
+            self._show_file(rel, _jump_text(rel, jump))
         elif kind == "삭제":
-            self._show_file(name, f"{name}  삭제")
+            self._show_file(rel, f"{rel}  삭제")
         elif kind == "생성":
-            self._show_file(name, f"{name}  새로 생김")
+            self._show_file(rel, f"{rel}  새로 생김")
         if kind in ("생성", "수정"):
             self._check_ransom_note(path)
         if kind in ("수정", "삭제"):
             self._check_canary(name, kind)
-        self._analyze(name)
+        self._analyze(rel)
 
     def _check_canary(self, name, what):
         """
@@ -246,8 +289,9 @@ class RansomEventHandler(FileSystemEventHandler):
         if name not in cfg.CANARY_NAMES:
             return
         # 같은 미끼에 이벤트가 여러 번 와도 기록은 한 번만 (미끼마다 따로 기록)
-        first = name not in {n for _, n, _ in self.canary_hits}
-        self.canary_hits.append((time.time(), name, what))
+        with self._state_lock:
+            first = name not in {n for _, n, _ in self.canary_hits}
+            self.canary_hits.append((time.time(), name, what))
         if first:
             reason = f"미끼 파일 {what} — 정상 작업에서는 건드리지 않는 파일"
             ui.event("warn", "미끼 파일", f"{name}  {what}")
@@ -261,99 +305,141 @@ class RansomEventHandler(FileSystemEventHandler):
           파일이 막 생긴 순간에는 아직 내용이 비어 있을 수 있다. 내용이 써진
           직후의 "수정" 이벤트에서 다시 확인해야 내용 키워드를 찾을 수 있다.
         """
-        name = Path(path).name
-        if name in self.initial_files or name in self.notes_found:
+        rel = _rel_key(path)
+        if rel in self.initial_files or rel in self.notes_found:
             return
         evidence = find_note_evidence(path)
         if evidence is None:
             return
-        self.notes_found.add(name)
+        self.notes_found.add(rel)
         name_hits, content_hits = evidence
         reason = (f"랜섬노트 의심 파일 발견 (이름 키워드: {name_hits or '없음'}, "
                   f"내용 키워드: {content_hits or '없음'}) — 증거 기록, 점수 미반영")
         keywords = ", ".join(list(name_hits or []) + list(content_hits or []))
-        ui.event("warn", "랜섬노트", f"{name}  (키워드 {keywords})")
+        ui.event("warn", "랜섬노트", f"{rel}  (키워드 {keywords})")
         # risk_score 는 지금 점수를 그대로 적는다 (노트가 점수를 올리지는 않는다)
-        log_event("detect", file=name, risk_score=self.last_score, reason=reason)
+        log_event("detect", file=rel, risk_score=self.last_score, reason=reason)
 
     def _analyze(self, name):
         """이벤트 하나가 들어올 때마다 신호를 다시 계산하고 점수를 매긴다."""
         now = time.time()
-        self.recent.append((now, name))
+        should_start_watch = False
+        should_log_detect = False
+        should_trigger_alert = False
+        alert_seq = 0
+        detect_reason = ""
+        detect_short = ""
 
-        # 윈도우 밖으로 밀려난(WINDOW_SECONDS 보다 오래된) 기록은 버린다.
-        prune(self.recent, now)
-        prune(self.ext_changes, now)
-        prune(self.entropy_jumps, now)
-        prune(self.canary_hits, now)
+        with self._state_lock:
+            self.recent.append((now, name))
 
-        # 이벤트 "개수"가 아니라 "서로 다른 파일 수"를 센다.
-        # Windows 는 파일 하나를 저장할 때도 생성·수정 이벤트를 여러 번 보내므로,
-        # 이벤트 개수로 세면 실제보다 부풀려진다. set 은 중복을 자동으로 없앤다.
-        distinct = len({fname for _, fname in self.recent})
-        ext_points, top_ext, ext_files = ext_score(self.ext_changes)
-        ent_points, ent_files = entropy_score(self.entropy_jumps)
+            # 윈도우 밖으로 밀려난(WINDOW_SECONDS 보다 오래된) 기록은 버린다.
+            prune(self.recent, now)
+            prune(self.ext_changes, now)
+            prune(self.entropy_jumps, now)
+            prune(self.canary_hits, now)
 
-        signals = {
-            "burst": burst_score(distinct),
-            "ext": ext_points,
-            "entropy": ent_points,
-            # 미끼 파일은 개수가 아니라 "건드려졌느냐"만 본다 → 윈도우 안에 있으면 최고점
-            "canary": cfg.WEIGHTS["canary"] if self.canary_hits else 0,
-        }
-        score = total_risk(signals)
+            distinct = len({fname for _, fname in self.recent})
+            ext_points, top_ext, ext_files = ext_score(self.ext_changes)
+            ent_points, ent_files = entropy_score(self.entropy_jumps)
 
-        # 의심이 시작되면(점수 > 0) 범인 찾기용 첫 측정을 미리 해 둔다
-        if score > 0 and not self.alerted:
+            signals = {
+                "burst": burst_score(distinct),
+                "ext": ext_points,
+                "entropy": ent_points,
+                "canary": cfg.WEIGHTS["canary"] if self.canary_hits else 0,
+            }
+            score = total_risk(signals)
+
+            if score > 0 and not self.alerted:
+                should_start_watch = True
+
+            ent_modes = {item[2] for item in self.entropy_jumps if len(item) >= 3}
+            entropy_mode = (
+                ENTROPY_MODE_HEADER if ENTROPY_MODE_HEADER in ent_modes
+                else ("full" if ent_modes else None)
+            )
+
+            if score != self.last_score and score > 0:
+                should_log_detect = True
+                parts = []
+                if signals["burst"]:
+                    parts.append(f"최근 {cfg.WINDOW_SECONDS}초간 파일 {distinct}개 변경 (변경 급증 +{signals['burst']})")
+                if signals["ext"]:
+                    parts.append(f"{ext_files}개 파일이 {top_ext} 로 일괄 변경 (확장자 +{signals['ext']})")
+                if signals["entropy"]:
+                    mode_tag = " [header_4kb]" if entropy_mode == ENTROPY_MODE_HEADER else " [full]"
+                    parts.append(f"{ent_files}개 파일 내용이 무작위 데이터로 바뀜{mode_tag} (엔트로피 +{signals['entropy']})")
+                if signals["canary"]:
+                    hit = ", ".join(sorted({n for _, n, _ in self.canary_hits}))
+                    parts.append(f"미끼 파일 {hit} 변경 (미끼 +{signals['canary']})")
+                detect_reason = " / ".join(parts)
+                short_parts = []
+                for key, label in SIGNAL_LABELS:
+                    if signals[key]:
+                        suffix = f"({entropy_mode})" if key == "entropy" and entropy_mode else ""
+                        short_parts.append(f"{label}{suffix} +{signals[key]}")
+                detect_short = " · ".join(short_parts)
+
+            if score >= cfg.ALERT_THRESHOLD and not self.alerted:
+                self.alerted = True
+                self.alert_seq += 1
+                alert_seq = self.alert_seq
+                self.last_entropy_mode = entropy_mode
+                should_trigger_alert = True
+            elif score < cfg.ALERT_THRESHOLD:
+                self.alerted = False
+
+            self.last_score = score
+
+        if should_start_watch:
             self.culprit.start_watch()
 
-        # 점수가 바뀔 때만 detect 를 기록한다. 매 이벤트마다 쓰면 로그가 넘친다.
-        if score != self.last_score and score > 0:
-            # 판정 근거: 점수를 받은 신호만 골라 사람이 읽을 수 있게 적는다.
-            parts = []
-            if signals["burst"]:
-                parts.append(f"최근 {cfg.WINDOW_SECONDS}초간 파일 {distinct}개 변경 (변경 급증 +{signals['burst']})")
-            if signals["ext"]:
-                parts.append(f"{ext_files}개 파일이 {top_ext} 로 일괄 변경 (확장자 +{signals['ext']})")
-            if signals["entropy"]:
-                parts.append(f"{ent_files}개 파일 내용이 무작위 데이터로 바뀜 (엔트로피 +{signals['entropy']})")
-            if signals["canary"]:
-                hit = ", ".join(sorted({n for _, n, _ in self.canary_hits}))
-                parts.append(f"미끼 파일 {hit} 변경 (미끼 +{signals['canary']})")
-            reason = " / ".join(parts)
-            short = " · ".join(f"{label} +{signals[key]}" for key, label in SIGNAL_LABELS if signals[key])
-            ui.risk(score, cfg.ALERT_THRESHOLD, short)
-            log_event("detect", file=name, risk_score=score, reason=reason)
+        if should_log_detect:
+            ui.risk(score, cfg.ALERT_THRESHOLD, detect_short)
+            extra = {"entropy_mode": entropy_mode} if entropy_mode else {}
+            log_event("detect", file=name, risk_score=score, reason=detect_reason, **extra)
 
-        if score >= cfg.ALERT_THRESHOLD and not self.alerted:
-            self.alerted = True
-            culprit = self.culprit.find()
-            reason = f"위험 점수 {score} ≥ 임계값 {cfg.ALERT_THRESHOLD}"
-            if culprit:
-                reason += f" / 범인 추정: {culprit['name']} (PID {culprit['pid']}, {culprit['evidence']})"
+        if should_trigger_alert:
+            # watchdog 메인 감시 스레드가 블로킹되지 않도록 범인 조회 + 경보 기록 +
+            # 차단·복구 흐름 전체를 별도 Responder 백그라운드 스레드에서 처리한다.
+            t = threading.Thread(
+                target=self._handle_alert_async,
+                args=(name, score, entropy_mode, alert_seq),
+                daemon=True,
+                name="AlertResponder",
+            )
+            self._alert_thread = t
+            t.start()
+
+    def _handle_alert_async(self, name, score, entropy_mode, alert_seq=0):
+        """백그라운드 Responder 스레드에서 범인 식별(culprit.find) → 경보 기록 → 차단·복구 실행."""
+        culprit = self.culprit.find()
+        reason = f"위험 점수 {score} ≥ 임계값 {cfg.ALERT_THRESHOLD}"
+        if entropy_mode:
+            reason += f" [entropy_mode={entropy_mode}]"
+        if culprit:
+            reason += f" / 범인 추정: {culprit['name']} (PID {culprit['pid']}, {culprit['evidence']})"
+        else:
+            why = self.culprit.last_error or "최근 Sysmon 및 psutil 폴백 기록에서 후보 프로세스를 찾지 못함"
+            if not is_admin():
+                why = "관리자 권한 없음(Sysmon 불가) 및 psutil 폴백에서 연관 후보를 찾지 못함"
+            reason += f" / 범인 프로세스를 특정하지 못함 (원인: {why})"
+        mode_note = f" · {entropy_mode}" if entropy_mode else ""
+        if culprit:
+            ui.event("alert", "경보", f"{score}점{mode_note} · 범인 {_culprit_label(culprit)}  (PID {culprit['pid']})")
+        else:
+            ui.event("alert", "경보", f"{score}점{mode_note} · 범인을 찾지 못함")
+            ui.note(f"원인: {why}")
+        alert_extra = {"entropy_mode": entropy_mode} if entropy_mode else {}
+        log_event("alert", file=name, risk_score=score, reason=reason,
+                  process=culprit["name"] if culprit else None,
+                  pid=culprit["pid"] if culprit else None, **alert_extra)
+        if self.on_alert:
+            if getattr(self.on_alert, "_accepts_seq", False):
+                self.on_alert(culprit, score, alert_seq)
             else:
-                # 왜 못 찾았는지도 남긴다. 이유가 없으면 "권한 문제인지, 기록이 없는지"를
-                # 시험을 다시 돌려 가며 추측해야 한다.
-                why = self.culprit.last_error or "최근 기록에서 후보 프로세스를 찾지 못함"
-                if not is_admin():
-                    why = "관리자 권한이 아니라 Sysmon 기록을 읽을 수 없음"
-                reason += f" / 범인 프로세스를 특정하지 못함 (원인: {why})"
-            if culprit:
-                ui.event("alert", "경보", f"{score}점 · 범인 {_culprit_label(culprit)}  (PID {culprit['pid']})")
-            else:
-                ui.event("alert", "경보", f"{score}점 · 범인을 찾지 못함")
-                ui.note(f"원인: {why}")
-            log_event("alert", file=name, risk_score=score, reason=reason,
-                      process=culprit["name"] if culprit else None,
-                      pid=culprit["pid"] if culprit else None)
-            # 판단 결과를 차단 모듈에 넘긴다 (범인을 못 찾았으면 None 이 넘어간다)
-            if self.on_alert:
                 self.on_alert(culprit, score)
-        elif score < cfg.ALERT_THRESHOLD:
-            # 점수가 다시 내려가면 다음 공격에 경보를 낼 수 있게 초기화
-            self.alerted = False
-
-        self.last_score = score
 
 
 # ---------------------------------------------------------------------------
@@ -363,8 +449,11 @@ SIGNAL_LABELS = (("canary", "미끼"), ("entropy", "엔트로피"), ("ext", "확
 
 
 def _jump_text(name, jump):
-    before, after = jump
-    return f"{name}  내용이 무작위로 바뀜 (엔트로피 {before:.1f} → {after:.1f})"
+    mode = jump["mode"]
+    before, after = jump["before"], jump["after"]
+    if mode == ENTROPY_MODE_HEADER:
+        return f"{name}  앞 4KB 헤더 암호화 의심 [{mode}] (엔트로피 {before:.1f} → {after:.1f})"
+    return f"{name}  내용이 무작위로 바뀜 [{mode}] (엔트로피 {before:.1f} → {after:.1f})"
 
 
 def _culprit_label(culprit):
@@ -395,7 +484,10 @@ def is_admin():
         return False
 
 
-def make_responder(blocker, get_handler):
+ALERT_RETRY_COOLDOWN = 2.5   # 차단 실패 시 alerted 상태 자동 해제까지의 쿨다운(초)
+
+
+def make_responder(blocker, get_handler, retry_cooldown=ALERT_RETRY_COOLDOWN):
     """
     경보가 뜨면 부를 함수를 만들어 돌려준다.
 
@@ -407,20 +499,38 @@ def make_responder(blocker, get_handler):
 
     왜 차단에 성공했을 때만 복원하나?
       공격 프로세스가 살아 있는데 복원하면, 되돌린 파일을 곧바로 다시 암호화당한다.
-      그래서 차단 실패 시에는 복원을 미루고, 사람이 확인한 뒤 recover.py 를 실행하게 한다.
+      그래서 차단 실패 시에는 복원을 미루고, 쿨다운(retry_cooldown) 뒤 alerted 상태를 풀어
+      후속 이벤트에서 재탐지·재차단을 시도할 수 있게 한다.
     """
-    def respond(culprit, score):
+    def respond(culprit, score, alert_seq=None):
         if not blocker.block(culprit, score):
             why = (blocker.last_reason or "").removeprefix("[연습 모드] ").removeprefix("차단 실패: ")
             if blocker.dry_run:
                 ui.event("info", "연습 모드", why)
             else:
                 ui.event("fail", "차단 실패", why)
-                ui.note("자동 복원 보류 — 공격이 멈춘 것을 확인한 뒤 python main.py recover")
+                ui.note(f"자동 복원 보류 — {retry_cooldown:.1f}초 후 재시도 허용 (수동 복원: python main.py recover)")
+
+            handler = get_handler()
+            seq = alert_seq if alert_seq is not None else getattr(handler, "alert_seq", 0)
+
+            def _release_alert():
+                time.sleep(retry_cooldown)
+                h = get_handler()
+                if h is not None:
+                    if hasattr(h, "release_alert_if_seq"):
+                        h.release_alert_if_seq(seq)
+                    elif not h.paused:
+                        h.alerted = False
+
+            threading.Thread(target=_release_alert, daemon=True, name="AlertCooldown").start()
             return
         ui.event("alert", "차단", blocker.last_reason or "")
         handler = get_handler()
-        handler.paused = True
+        if hasattr(handler, "set_paused"):
+            handler.set_paused(True)
+        else:
+            handler.paused = True
         try:
             restored, quarantined = restore_all(reason=f"차단 후 자동 복원 (위험 점수 {score})")
             ui.event("ok", "복원", f"{restored}개 복원 · {quarantined}개 격리")
@@ -429,12 +539,16 @@ def make_responder(blocker, get_handler):
             time.sleep(1.0)
         finally:
             handler.reset()
-            handler.paused = False
+            if hasattr(handler, "set_paused"):
+                handler.set_paused(False)
+            else:
+                handler.paused = False
 
-    def on_alert(culprit, score):
-        threading.Thread(target=respond, args=(culprit, score), daemon=True,
-                         name="Responder").start()
+    def on_alert(culprit, score, alert_seq=None):
+        # _handle_alert_async 가 이미 Responder 백그라운드 스레드에서 호출하므로 바로 실행한다.
+        respond(culprit, score, alert_seq=alert_seq)
 
+    on_alert._accepts_seq = True
     return on_alert
 
 
@@ -490,6 +604,8 @@ def main(args):
     blocker.start_guard()
     handler = RansomEventHandler()
     handler.on_alert = make_responder(blocker, lambda: handler)
+    # 방어 시작 시점부터 Sysmon 수집을 상시 가동해 경보 시 즉시 범인을 식별할 수 있게 한다
+    handler.culprit.start_watch()
     observer.schedule(handler, str(cfg.WATCH_DIR), recursive=True)
     observer.start()
 
@@ -503,10 +619,9 @@ def main(args):
     if backup_problem:
         ui.warn(f"백업 거부 — 보호 폴더가 이미 공격받은 흔적: {backup_problem}", backup_problem.kept)
     if not admin:
-        # 탐지·경보는 되지만 범인을 못 찾으므로 차단·자동 복원이 일어나지 않는다. 시작할 때 바로 알린다.
-        warning = "관리자 권한이 아닙니다 → 범인 찾기(Sysmon)가 불가능해 차단·자동 복원이 되지 않습니다"
-        ui.warn(warning, "관리자 터미널에서 다시 실행하세요.")
-        log_event("monitor", reason=f"경고: {warning}")
+        warning = "관리자 권한 없음 → Sysmon 대신 psutil 폴백 모드로 동작"
+        ui.warn(warning, "정밀 범인 식별(Sysmon)이 필요하면 관리자 터미널에서 실행하세요.")
+        log_event("monitor", reason=f"안내: {warning}")
     if cfg.BLOCK_DRY_RUN:
         ui.warn("연습 모드(--dry-run): 공격 프로세스를 죽이지 않고 기록만 합니다")
     ui.event("info", "감시 시작", "Ctrl+C 로 종료" + ("" if cfg.LOG_MONITOR else " · 파일 변화는 표시 안 함(--quiet)"))
@@ -522,6 +637,7 @@ def main(args):
     except KeyboardInterrupt:
         ui.event("info", "감시 종료")
     finally:
+        handler.culprit.running = False
         blocker.stop_guard()
         observer.stop()
         observer.join()

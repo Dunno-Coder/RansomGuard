@@ -62,10 +62,18 @@ class CulpritFinder:
     def __init__(self):
 
         self.me = os.getpid()
+        try:
+            me_proc = psutil.Process(self.me)
+            self._protected_pids = {0, 4, self.me} | {p.pid for p in me_proc.parents()}
+        except psutil.Error:
+            self._protected_pids = {0, 4, self.me}
 
         # 감시 폴더 경로
         self.test_dir = os.path.normcase(
             os.path.abspath(str(cfg.WATCH_DIR))
+        )
+        self.base_dir = os.path.normcase(
+            os.path.abspath(str(cfg.BASE_DIR))
         )
 
         # 수집 설정
@@ -85,6 +93,10 @@ class CulpritFinder:
         # 최근 Sysmon 이벤트 보관
         self.records = deque(maxlen=self.max_records)
 
+        # psutil I/O 폴백용 최근 쓰기 바이트 스냅샷: (timestamp, {(pid, create_time): write_bytes})
+        self._io_snapshots = deque(maxlen=60)
+        self._io_lock = threading.Lock()
+
         # 마지막으로 읽은 Sysmon EventRecordID
         self.last_record_id = 0
 
@@ -96,6 +108,7 @@ class CulpritFinder:
         self.running = False
 
         self.lock = threading.RLock()
+        self._poll_lock = threading.Lock()
 
         # 수집 오류 기록
         self.last_error = None
@@ -415,44 +428,72 @@ class CulpritFinder:
     # 실시간 이벤트 수집
     # ==========================================================
 
-    def _collect_loop(self):
+    def _poll_once(self):
 
-        """새로운 Sysmon 이벤트를 지속적으로 수집한다."""
+        """현재 시점까지 새로 쌓인 Sysmon 이벤트를 동기 1회 즉시 조회한다."""
 
-        while self.running:
-
+        with self._poll_lock:
             try:
+                with self.lock:
+                    last_id = self.last_record_id
 
-                if self.last_record_id == 0:
-
+                if last_id == 0:
                     xpath = (
                         "*[System["
                         "(EventID=11 or EventID=23 or EventID=26)"
                         "]]"
                     )
-
                 else:
-
                     xpath = (
                         "*[System["
                         "(EventID=11 or EventID=23 or EventID=26)"
-                        f" and EventRecordID > {self.last_record_id}"
+                        f" and EventRecordID > {last_id}"
                         "]]"
                     )
 
                 for record in self._query_events(xpath):
-
-                    if not self.running:
-                        break
-
                     self._save_record(record)
 
                 self.last_error = None
 
             except Exception as exc:
-
                 self.last_error = str(exc)
 
+    def _is_protected(self, pid, name=""):
+        """Windows 핵심 프로세스, 탐지 엔진 자신 및 부모 프로세스는 범인 후보에서 제외한다."""
+        if pid <= 0 or pid in self._protected_pids:
+            return True
+        if name and name.lower() in cfg.PROTECTED_PROCESS_NAMES:
+            return True
+        return False
+
+    def _snapshot_io(self):
+        """현재 실행 중인 비보호 프로세스들의 누적 write_bytes 스냅샷을 기록한다."""
+        snap = {}
+        for proc in psutil.process_iter(["pid", "name", "create_time"]):
+            try:
+                info = proc.info
+                pid = info["pid"]
+                if self._is_protected(pid, info.get("name") or ""):
+                    continue
+                ct = info.get("create_time")
+                if ct is None:
+                    continue
+                io_c = proc.io_counters()
+                snap[(pid, ct)] = io_c.write_bytes
+            except (psutil.Error, OSError):
+                continue
+        with self._io_lock:
+            self._io_snapshots.append((time.time(), snap))
+        return snap
+
+    def _collect_loop(self):
+
+        """새로운 Sysmon 이벤트를 지속적으로 수집한다."""
+
+        while self.running:
+            self._poll_once()
+            self._snapshot_io()
             time.sleep(self.poll_interval)
 
     # ==========================================================
@@ -465,6 +506,9 @@ class CulpritFinder:
 
         if self.thread and self.thread.is_alive():
             return
+
+        # psutil I/O 폴백 기준선 확보 (Sysmon 미탐 시 최근 쓰기 급증량 계산에 사용)
+        self._snapshot_io()
 
         # 초기 수집 시작 기준
         self.startup_record_id = None
@@ -540,6 +584,142 @@ class CulpritFinder:
             return None
 
     # ==========================================================
+    # psutil I/O 폴백 범인 식별 (r+b 덮어쓰기 등 Sysmon 미탐 보완)
+    # ==========================================================
+
+    def _find_via_psutil(self):
+        """
+        Sysmon Event 11/26 에서 범인을 찾지 못했을 때(--partial 의 r+b 덮어쓰기 등)
+        psutil io_counters().write_bytes 및 open_files() 폴백으로 범인을 추적한다.
+
+        오차단(False Kill) 및 지연 방지 원칙:
+          - Windows 핵심 프로세스, 탐지 엔진 자신·부모 프로세스는 제외한다.
+          - WATCH_DIR·워크스페이스와 무관한 일반 프로세스(Chrome, VS Code 등)는
+            쓰기량만으로 절대 차단 대상으로 선정하지 않는다.
+          - 워크스페이스 연관 프로세스 중 활성 쓰기 후보가 잡히면 즉시 반환해
+            불필요한 전체 open_files() 순회 지연을 제거한다.
+          - 워크스페이스 외부 프로세스는 WATCH_DIR 내부 파일 핸들(open_files)이
+            직접 확인된 경우에만 범인으로 인정한다.
+        """
+        now = time.time()
+        cutoff = now - cfg.WINDOW_SECONDS
+
+        # WINDOW_SECONDS 이내의 가장 오래된 I/O 기준선 스냅샷 선택
+        with self._io_lock:
+            baseline_snap = None
+            for ts, snap in self._io_snapshots:
+                if ts >= cutoff:
+                    baseline_snap = snap
+                    break
+            if baseline_snap is None and self._io_snapshots:
+                baseline_snap = self._io_snapshots[-1][1]
+
+        # 기준선이 전혀 없으면 짧은 구간(0.1s) 델타를 즉석 측정한다
+        if baseline_snap is None:
+            baseline_snap = self._snapshot_io()
+            time.sleep(0.1)
+
+        workspace_candidates = []  # (write_delta, proc_obj, info_dict)
+        external_active = []       # (write_delta, proc_obj, info_dict) — open_files 직접 확인 전용
+
+        for proc in psutil.process_iter(["pid", "name", "exe", "cmdline", "create_time"]):
+            try:
+                info = proc.info
+                pid = info["pid"]
+                name = info.get("name") or ""
+                if self._is_protected(pid, name):
+                    continue
+                exe = info.get("exe") or proc.exe()
+                if not exe:
+                    continue
+                ct = info.get("create_time") or proc.create_time()
+                cmdline_list = info.get("cmdline") or []
+                cmdline = " ".join(cmdline_list)
+
+                # 최근 쓰기 바이트 급증량 계산 (빠른 커널 카운터 조회, 블로킹 없음)
+                write_delta = 0
+                try:
+                    cur_write = proc.io_counters().write_bytes
+                    key = (pid, ct)
+                    if key in baseline_snap:
+                        write_delta = max(0, cur_write - baseline_snap[key])
+                    elif ct >= cutoff:
+                        write_delta = cur_write
+                except (psutil.Error, OSError):
+                    continue
+
+                if write_delta < 1024:
+                    continue
+
+                in_workspace = False
+                cmd_norm = os.path.normcase(cmdline)
+                if self.test_dir in cmd_norm or self.base_dir in cmd_norm:
+                    in_workspace = True
+                else:
+                    try:
+                        cwd_norm = os.path.normcase(os.path.abspath(proc.cwd()))
+                        if cwd_norm == self.test_dir or cwd_norm == self.base_dir:
+                            in_workspace = True
+                    except (psutil.Error, OSError):
+                        pass
+
+                proc_dict = {
+                    "pid": pid,
+                    "name": name,
+                    "exe": exe,
+                    "cmdline": cmdline,
+                    "create_time": ct,
+                    "process_guid": "",
+                }
+
+                if in_workspace:
+                    workspace_candidates.append((write_delta, proc, proc_dict))
+                elif write_delta >= 4096 and ct >= cutoff:
+                    # 최근 윈도우 내 새로 뜬 외부 프로세스만 WATCH_DIR 핸들 확인 후보에 올림
+                    external_active.append((write_delta, proc, proc_dict))
+            except (psutil.Error, OSError):
+                continue
+
+        workspace_candidates.sort(key=lambda item: item[0], reverse=True)
+        external_active.sort(key=lambda item: item[0], reverse=True)
+
+        # 최우선(1순위): WATCH_DIR 내 열린 파일 핸들(open_files)을 직접 보유한 프로세스.
+        # cwd==BASE_DIR 인 무관 프로세스(예: Streamlit 대시보드)보다 실제 WATCH_DIR 핸들을
+        # 연 프로세스(외부 공격자 포함)를 먼저 판정한다.
+        open_hits = []
+        seen_pids = set()
+        for w_delta, proc, proc_dict in workspace_candidates[:3] + external_active[:3]:
+            if proc_dict["pid"] in seen_pids:
+                continue
+            seen_pids.add(proc_dict["pid"])
+            try:
+                matched = [of.path for of in proc.open_files() if self._is_target_file(of.path)]
+            except (psutil.Error, OSError):
+                matched = []
+            if matched:
+                open_hits.append((len(matched), w_delta, proc_dict))
+
+        if open_hits:
+            open_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            cnt, w_delta, best = open_hits[0]
+            best["evidence"] = (
+                f"psutil 폴백(open_files): {cfg.WATCH_DIR.name}/ 내 열린 파일 "
+                f"{cnt}개, 최근 쓰기 +{w_delta:,}B"
+            )
+            return best
+
+        # 2순위: open_files 순간 포착이 안 된 경우 워크스페이스·감시경로 연관 활성 쓰기 후보 선택
+        if workspace_candidates:
+            w_delta, _, best = workspace_candidates[0]
+            best["evidence"] = (
+                f"psutil 폴백(I/O 급증 · 작업폴더): 최근 쓰기 +{w_delta:,}B"
+            )
+            return best
+
+        # 확실한 연관 근거가 없으면 정상 프로세스 오차단(False Kill) 방지를 위해 None 반환
+        return None
+
+    # ==========================================================
     # 범인 식별
     # ==========================================================
 
@@ -547,17 +727,15 @@ class CulpritFinder:
 
         """
         최근 WINDOW_SECONDS 동안의 Sysmon 이벤트를 분석한다.
-
-        판단 기준:
-            WATCH_DIR 내부의 파일 생성 및 삭제 이벤트 수
+        Sysmon 에서 범인을 찾지 못하면(--partial 의 r+b 덮어쓰기 등)
+        psutil open_files() / io_counters() 폴백으로 범인을 추적한다.
 
         반환:
             프로세스 정보 dict 또는 None
         """
 
-        # 수집 스레드가 이벤트를 처리할 시간 확보
-        if self.thread and self.thread.is_alive():
-            time.sleep(self.poll_interval * 2)
+        # 1초 sleep 없이 호출 즉시 동기 1회 Sysmon 조회로 최신 이벤트를 반영한다
+        self._poll_once()
 
         # 분석 시간 범위
         cutoff = time.time() - cfg.WINDOW_SECONDS
@@ -570,7 +748,7 @@ class CulpritFinder:
             ]
 
         if not records:
-            return None
+            return self._find_via_psutil()
 
         # ProcessGuid별 파일 변경 기록
         groups = defaultdict(list)
@@ -588,7 +766,7 @@ class CulpritFinder:
             groups[guid].append(record)
 
         if not groups:
-            return None
+            return self._find_via_psutil()
 
         # 프로세스별 파일 변경 수 집계
         candidates = []
@@ -624,7 +802,7 @@ class CulpritFinder:
                 break
 
         else:
-            return None
+            return self._find_via_psutil()
 
         # 이벤트 유형별 집계
         event_counts = defaultdict(int)

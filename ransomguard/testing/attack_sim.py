@@ -1,5 +1,5 @@
 """
-attack_sim.py — 방어 시스템 시험용 "가짜 랜섬웨어" (실제 암호화 없음)
+attack_sim.py - 방어 시스템 시험용 "가짜 랜섬웨어" (실제 암호화 없음)
 
 왜 필요한가?
   탐지 → 차단 → 복원 → 검증이 실제로 이어지는지 보려면, 랜섬웨어처럼 "행동"하는
@@ -14,7 +14,7 @@ attack_sim.py — 방어 시스템 시험용 "가짜 랜섬웨어" (실제 암�
 
 실제 랜섬웨어와 다른 점:
   - 암호화가 아니라 무작위 데이터로 덮어쓴다. 되돌릴 "열쇠"가 없으므로
-    복구는 오직 백업(backup_vault/)으로만 가능하다 — 그게 이 시험의 핵심이다.
+    복구는 오직 백업(backup_vault/)으로만 가능하다 - 그게 이 시험의 핵심이다.
   - 일부러 천천히(기본 0.15초에 1개) 움직여, 공격 "도중에" 막히는지 볼 수 있게 했다.
 
 사용법 (탐지 엔진을 먼저 켠 뒤, 다른 터미널에서):
@@ -40,35 +40,69 @@ TARGET = BASE_DIR / "test_files"   # 대상 폴더는 고정. 설정·명령줄�
 NOTE_NAME = "README_랜섬노트.txt"
 NOTE_TEXT = ("your files are encrypted. pay bitcoin to decrypt.\n"
              "(시험용 가짜 랜섬노트입니다. 실제로 암호화되지 않았습니다.)\n")
+CANARY_NAMES = {"!000_가짜_고객명단.xlsx", "힣_가짜_급여대장.xlsx"}
 
 
 DEFAULT_DELAY = 0.15
+PARTIAL_BYTES = 4096
 
 
-def main(delay=DEFAULT_DELAY):
-    """delay: 파일 하나를 망가뜨린 뒤 쉬는 시간(초)"""
+def _overwrite_partial(path):
+    """파일의 앞 4KB만 무작위 바이트로 덮어쓰고 나머지 뒷부분은 원본 그대로 유지한다."""
+    size = path.stat().st_size
+    n = min(size, PARTIAL_BYTES) if size > 0 else 1
+    with open(path, "r+b") as f:
+        f.seek(0)
+        f.write(os.urandom(n))
+
+
+def main(delay=DEFAULT_DELAY, evade_canary=False, partial=False):
+    """
+    delay: 파일 하나를 망가뜨린 뒤 쉬는 시간(초)
+    evade_canary: True 면 미끼 파일(CANARY_NAMES)을 건너뛰고 일반 파일만 암호화한다.
+    partial: True 면 파일 전체 대신 앞 4KB 헤더만 무작위 바이트로 덮어쓴다(부분 암호화).
+    """
     if not TARGET.is_dir():
         print(f"대상 폴더가 없습니다: {TARGET} (먼저 python main.py setup)")
         return
 
-    print(f"[가짜 공격] PID {os.getpid()} — {TARGET} 공격 시작")
+    labels = []
+    if partial:
+        labels.append("앞 4KB 부분 암호화")
+    else:
+        labels.append("고속 암호화")
+    if evade_canary:
+        labels.append("미끼 회피")
+    mode_label = ", ".join(labels)
+    print(f"[가짜 공격:{mode_label}] PID {os.getpid()} - {TARGET} 공격 시작")
     (TARGET / NOTE_NAME).write_text(NOTE_TEXT, encoding="utf-8")
 
     count = 0
     for p in sorted(TARGET.iterdir()):
         if not p.is_file() or p.name == NOTE_NAME or p.suffix == ".locked":
             continue
-        p.write_bytes(os.urandom(max(p.stat().st_size, 1)))   # 내용을 무작위 데이터로
+        if evade_canary and p.name in CANARY_NAMES:
+            continue
+        if partial:
+            _overwrite_partial(p)
+        else:
+            p.write_bytes(os.urandom(max(p.stat().st_size, 1)))   # 내용을 무작위 데이터로
         p.rename(p.with_name(p.name + ".locked"))              # 확장자 바꾸기
         count += 1
-        time.sleep(delay)
+        if delay > 0:
+            time.sleep(delay)
 
     # 여기까지 왔다면 방어 시스템이 막지 못한 것이다 (차단되면 위에서 강제 종료된다)
-    print(f"[가짜 공격] 끝까지 실행됨: {count}개 파일 망가뜨림 — 차단되지 않았습니다")
+    print(f"[가짜 공격:{mode_label}] 끝까지 실행됨: {count}개 파일 망가뜨림 - 차단되지 않았습니다")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="시험용 가짜 랜섬웨어 (test_files 전용)")
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY,
                         help=f"파일 하나를 망가뜨린 뒤 쉬는 시간(초), 기본 {DEFAULT_DELAY}")
-    main(parser.parse_args().delay)
+    parser.add_argument("--evade-canary", action="store_true",
+                        help="미끼 파일(canary)을 건드리지 않고 일반 파일만 암호화")
+    parser.add_argument("--partial", action="store_true",
+                        help="앞 4KB 헤더만 무작위 바이트로 덮어쓰는 부분 암호화 모드")
+    args = parser.parse_args()
+    main(args.delay, evade_canary=args.evade_canary, partial=args.partial)
