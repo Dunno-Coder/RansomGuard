@@ -6,7 +6,8 @@ signals.py — 행위 신호 계산
 
   변경 급증    burst_score()
   확장자 변경  ext_score(), is_temp()
-  엔트로피     shannon_entropy(), file_entropy(), is_entropy_jump(), entropy_score()
+  엔트로피     shannon_entropy(), head_entropy(), full_entropy(), file_entropy(),
+               file_entropy_profile(), is_entropy_jump(), detect_entropy_jump(), entropy_score()
   랜섬노트     find_note_evidence()   (점수 없음, 증거 기록용)
   공통         prune(), total_risk()
 """
@@ -136,22 +137,96 @@ def shannon_entropy(data):
     return -sum((c / total) * math.log2(c / total) for c in counts)
 
 
-def file_entropy(path):
-    """
-    파일 앞부분을 읽어 엔트로피를 잰다. 판단할 수 없으면 None.
+ENTROPY_MODE_FULL = "full"
+ENTROPY_MODE_HEADER = "header_4kb"
+FULL_SAMPLE_MAX_BYTES = 256 * 1024   # 대용량 파일 전체 읽기 상한 (256KB 균등 스트라이드 샘플링)
+_STRIDE_BLOCK_BYTES = 4096           # 스트라이드 블록 크기 (4KB)
 
-    왜 앞부분만? 암호화는 파일 전체를 바꾸므로 앞 4KB만 봐도 충분하고,
-    큰 파일을 통째로 읽으면 탐지가 느려진다.
-    """
+
+def _entropy_from_counts(counts, total):
+    if total <= 0:
+        return 0.0
+    return -sum((c / total) * math.log2(c / total) for c in counts.values() if c > 0)
+
+
+def head_entropy(path):
+    """파일의 앞 4KB(ENTROPY_SAMPLE_BYTES)만 읽어 헤더 엔트로피를 계산한다. 판단 불가 시 None."""
     try:
         with open_shared(path) as f:
             data = f.read(cfg.ENTROPY_SAMPLE_BYTES)
     except OSError:
-        # 다른 프로그램이 쓰는 중이라 잠겨 있거나, 그새 지워진 경우
         return None
     if len(data) < cfg.ENTROPY_MIN_BYTES:
         return None
     return shannon_entropy(data)
+
+
+def full_entropy(path):
+    """
+    파일 전체(256KB 초과 시 전체 구간 균등 스트라이드 샘플링 최대 256KB)의 엔트로피를 계산한다.
+    판단 불가 시 None.
+    """
+    profile = file_entropy_profile(path)
+    return profile["full"] if profile is not None else None
+
+
+def file_entropy_profile(path):
+    """
+    파일을 한 번만 열어 앞 4KB 헤더 엔트로피(head)와 전체 엔트로피(full)를 함께 계산한다.
+    - 파일 크기 <= 256KB(FULL_SAMPLE_MAX_BYTES): 전체 바이트를 정확히 계산한다.
+    - 파일 크기 >  256KB: 앞 4KB 헤더를 포함해 파일 전체 구간을 4KB 단위로 균등 스트라이드
+      샘플링(총 최대 256KB)하여 대용량 파일에서도 감시 스레드 블로킹을 방지한다.
+    반환값: {"full": float, "head": float} 또는 판단 불가 시 None.
+    """
+    sample_limit = cfg.ENTROPY_SAMPLE_BYTES
+    try:
+        with open_shared(path) as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size < cfg.ENTROPY_MIN_BYTES:
+                return None
+
+            head_data = f.read(sample_limit)
+            if len(head_data) < cfg.ENTROPY_MIN_BYTES:
+                return None
+            head_val = shannon_entropy(head_data)
+
+            counts = Counter(head_data)
+            total = len(head_data)
+
+            if file_size <= FULL_SAMPLE_MAX_BYTES:
+                rest = f.read(FULL_SAMPLE_MAX_BYTES)
+                if rest:
+                    counts.update(rest)
+                    total += len(rest)
+            else:
+                # 앞 4KB(블록 0)를 포함해 총 num_blocks(최대 64개 × 4KB = 256KB) 균등 샘플링
+                num_blocks = max(2, FULL_SAMPLE_MAX_BYTES // _STRIDE_BLOCK_BYTES)
+                max_offset = max(0, file_size - _STRIDE_BLOCK_BYTES)
+                for idx in range(1, num_blocks):
+                    offset = int(idx * max_offset / (num_blocks - 1))
+                    if offset < len(head_data):
+                        continue
+                    f.seek(offset)
+                    chunk = f.read(_STRIDE_BLOCK_BYTES)
+                    if chunk:
+                        counts.update(chunk)
+                        total += len(chunk)
+    except OSError:
+        # 다른 프로그램이 쓰는 중이라 잠겨 있거나, 그새 지워진 경우
+        return None
+    if total < cfg.ENTROPY_MIN_BYTES:
+        return None
+    return {
+        "full": _entropy_from_counts(counts, total),
+        "head": head_val,
+    }
+
+
+def file_entropy(path):
+    """
+    하위 호환용: 파일 앞 4KB(ENTROPY_SAMPLE_BYTES) 엔트로피를 돌려준다. 판단할 수 없으면 None.
+    """
+    return head_entropy(path)
 
 
 def is_entropy_jump(before, after):
@@ -165,9 +240,58 @@ def is_entropy_jump(before, after):
     return after - before >= cfg.ENTROPY_DELTA and after >= cfg.ENTROPY_FLOOR
 
 
+def detect_entropy_jump(before, after):
+    """
+    전체 엔트로피 변화량(delta_full)과 앞 4KB 헤더 엔트로피 변화량(delta_head) 중
+    큰 값을 기준으로 급증 여부를 판정한다.
+
+    before, after: {"full": float, "head": float} (기존 float 단일 값도 호환 지원)
+    급증 시 {"mode": "full"|"header_4kb", "before": float, "after": float,
+            "delta": float, "delta_full": float, "delta_head": float} 반환, 아니면 None.
+    """
+    if isinstance(before, dict):
+        b_full = before["full"]
+        b_head = before["head"]
+    else:
+        b_full = b_head = float(before)
+
+    if isinstance(after, dict):
+        a_full = after["full"]
+        a_head = after["head"]
+    else:
+        a_full = a_head = float(after)
+
+    delta_full = a_full - b_full
+    delta_head = a_head - b_head
+    full_jump = is_entropy_jump(b_full, a_full)
+    head_jump = is_entropy_jump(b_head, a_head)
+
+    if delta_head >= delta_full:
+        if not head_jump:
+            return None
+        # 전체 파일도 함께 급증했고 변화량 차이가 미미하면(4KB 이하 파일 또는 전체 암호화) full 로 분류
+        if full_jump and (delta_head - delta_full) < 0.2:
+            mode, b_val, a_val, d_val = ENTROPY_MODE_FULL, b_full, a_full, delta_full
+        else:
+            mode, b_val, a_val, d_val = ENTROPY_MODE_HEADER, b_head, a_head, delta_head
+    else:
+        if not full_jump:
+            return None
+        mode, b_val, a_val, d_val = ENTROPY_MODE_FULL, b_full, a_full, delta_full
+
+    return {
+        "mode": mode,
+        "before": b_val,
+        "after": a_val,
+        "delta": d_val,
+        "delta_full": delta_full,
+        "delta_head": delta_head,
+    }
+
+
 def entropy_score(jumps):
     """엔트로피가 급증한 "서로 다른 파일 수"로 점수를 매긴다."""
-    n = len({original for _, original in jumps})
+    n = len({item[1] for item in jumps})
     if n <= cfg.ENT_MIN_FILES:
         return 0, n
     ratio = (n - cfg.ENT_MIN_FILES) / (cfg.ENT_MAX_FILES - cfg.ENT_MIN_FILES)
