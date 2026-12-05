@@ -96,6 +96,15 @@ python main.py attack --evade-canary
 방어 시스템은 켜질 때 불변 백업부터 뜨므로 반드시 방어를 먼저 켠 뒤 공격을 실행합니다.
 `log.jsonl`에 `alert` → `block` → `recover_done` → `verify(risk_score 0)` 순서로 기록되고 `python main.py verify-log`가 `VERIFIED`를 출력하면 정상입니다.
 
+```text
+<타입>(<범위>): <주요 작업 내용 요약>
+```
+
+* **타입:** `feat`(기능 추가), `fix`(버그 수정), `refactor`(구조 개선), `tune`(임계값·가중치 조정), `docs`(문서), `chore`(설정·패키지)
+* **예시:**
+  * `feat: Sysmon 이벤트 기반 공격 프로세스 강제 종료 구현`
+  * `tune: 엔트로피 변화량 임계값 +1.2로 조정`
+  * `fix: watchdog 이벤트 버퍼링 지연 0.01초로 단축`
 ## 폴더 구성
 
 ```
