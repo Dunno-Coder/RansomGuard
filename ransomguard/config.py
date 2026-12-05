@@ -41,7 +41,7 @@ CANARY_CONTENT = "이 파일은 미끼 파일입니다. 실제 고객 정보가 
 # 탐지 설정값 (기본값)
 # ---------------------------------------------------------------------------
 # 위험 점수가 이 값 이상이면 경보(alert)를 낸다.
-ALERT_THRESHOLD = 80
+ALERT_THRESHOLD = 60
 
 # "최근"을 몇 초로 볼 것인가 (슬라이딩 윈도우 길이)
 WINDOW_SECONDS = 10
@@ -85,27 +85,14 @@ NOTE_CONTENT_KEYWORDS = ["bitcoin", "btc", "wallet", "decrypt", "encrypted",
 NOTE_MIN_CONTENT_HITS = 2   # 내용 키워드가 2개 이상 나와야 의심 (단어 하나는 우연일 수 있음)
 
 # 신호별 가중치(최고점). 모든 신호를 더한 뒤 100으로 자른다.
-# 공격자가 쉽게 피할 수 있는 신호(확장자)는 낮게, 피할 수 없는 신호(엔트로피)는
-# 높게 준다. 어떤 신호도 혼자서는 임계값(80)에 닿지 못한다 (미끼 파일 포함).
+# 기본 가중치에서 미끼 파일 변경은 단독으로 경보 임계값에 도달한다.
+# 랜섬노트는 증거로 기록한다.
 WEIGHTS = {
-    "burst": 30,   # 변경 급증
-    "ext": 20,     # 확장자 일괄 변경
-    # 엔트로피 급증: 공격자가 피할 수 없는 흔적 → 가장 높게.
-    # 변경 급증(30)과 합치면 정확히 80 → 확장자를 안 바꾸는 랜섬웨어도
-    # 공격 "도중에" 경보가 뜬다. 엔트로피 혼자서는(50) 여전히 경보가 안 뜬다.
-    "entropy": 50,
-    # 미끼 파일 변경: 정상이라면 아무도 건드리지 않는 파일 → 거의 확실한 신호.
-    # 그래도 혼자서는(60) 경보를 내지 않는다. 동기화 프로그램이나 직원의 실수로
-    # 건드려질 수도 있기 때문. 다른 신호가 조금만 붙어도 바로 80을 넘는다.
-    "canary": 60,
-    #
-    # 랜섬노트는 점수에 넣지 않는다. 공격이 끝난 뒤 1개만 남길 수 있어서
-    # 실시간 차단(kill) 판단에는 쓸 수 없기 때문. 대신 증거로만 기록한다.
+    "burst": 30,    # 변경 급증
+    "ext": 20,      # 확장자 일괄 변경
+    "entropy": 50,  # 엔트로피 급증
+    "canary": 60,   # 미끼 파일 변경
 }
-
-# 범인 프로세스 찾기(culprit.py, Sysmon 기반) 설정은 culprit.py 안의 기본값을 쓴다.
-#   SYSMON_POLL_SECONDS / SYSMON_LOOKBACK_SECONDS / SYSMON_MAX_RECORDS
-#   바꾸고 싶으면 여기에 같은 이름으로 적으면 culprit.py 가 그 값을 쓴다.
 
 # watchdog 이 이벤트를 모아서 넘겨주기 전에 기다리는 시간(초).
 # watchdog 7.x(Windows)는 "새 이벤트가 이 시간 동안 안 들어올 때까지" 계속 모았다가
@@ -156,7 +143,7 @@ INTERPRETERS = {
 # 설정 파일(config.json)로 설정 바꾸기
 # ---------------------------------------------------------------------------
 # 위에 적힌 값은 "기본값"이다. 실행할 때 아래 순서로 덮어쓴다 (뒤에 올수록 우선).
-#   1) 코드의 기본값  →  2) config.json  →  3) 명령줄 옵션(--threshold 등)
+#   1) 코드의 기본값  →  2) config.json  →  3) 명령줄 옵션(--window 등)
 # Suricata 같은 실제 탐지 시스템도 세부 설정은 파일에, 자주 바꾸는 것만 명령줄에 둔다.
 #
 # 감시 폴더(WATCH_DIR)는 일부러 여기에 넣지 않았다.
@@ -166,7 +153,6 @@ DEFAULT_CONFIG = BASE_DIR / "config.json"
 
 # config.json 의 이름 → 이 파일의 설정 변수 이름
 CONFIG_KEYS = {
-    "alert_threshold": "ALERT_THRESHOLD",
     "window_seconds": "WINDOW_SECONDS",
     "burst_min_files": "BURST_MIN_FILES",
     "burst_max_files": "BURST_MAX_FILES",
@@ -186,18 +172,15 @@ CONFIG_KEYS = {
 
 
 def apply_config(path):
-    """
-    설정 파일을 읽어 위의 설정 변수들을 덮어쓴다.
-
-    왜 모르는 이름에 경고를 하나?
-      "threshhold": 70 처럼 오타를 내면, 경고가 없을 때는 조용히 무시되고
-      기본값 80으로 실험하게 된다. 측정 결과가 엉뚱해져도 원인을 찾기 어렵다.
-    """
+    """설정 파일을 읽고 변경 가능한 설정을 적용한다."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
 
     for key, value in data.items():
-        if key == "weights":
+        if key == "alert_threshold":
+            if value != ALERT_THRESHOLD:
+                ui.warn(f"설정 파일: 경보 임계값은 {ALERT_THRESHOLD}점으로 고정됩니다.")
+        elif key == "weights":
             for signal, weight in value.items():
                 if signal in WEIGHTS:
                     WEIGHTS[signal] = weight
@@ -216,6 +199,7 @@ def apply_config(path):
 def current_settings():
     """지금 적용된 설정을 모아서 돌려준다. 시작할 때 로그에 남겨 실험 조건을 기록한다."""
     settings = {key: globals()[var] for key, var in CONFIG_KEYS.items()}
+    settings["alert_threshold"] = ALERT_THRESHOLD
     settings["known_ransom_exts"] = sorted(settings["known_ransom_exts"])
     settings["weights"] = dict(WEIGHTS)
     return settings

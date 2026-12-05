@@ -71,14 +71,11 @@ ABLATION_MODELS = [
 
 
 class _NoopCulprit:
-    """벤치마크에서는 직접 띄운 자식 프로세스 PID 를 제어하므로 Sysmon 조회를 생략한다."""
+    """벤치마크 측정에서는 감사 이벤트 조회를 생략한다."""
 
     last_error = None
 
-    def start_watch(self):
-        pass
-
-    def find(self):
+    def find(self, related_paths, trigger_paths):
         return None
 
 
@@ -656,7 +653,7 @@ def generate_ablation_chart(rows, png_path):
     plt.close(fig)
 
 
-def run_ablation(threshold=80, file_count=DEFAULT_FILE_COUNT, delay=DEFAULT_DELAY,
+def run_ablation(threshold=60, file_count=DEFAULT_FILE_COUNT, delay=DEFAULT_DELAY,
                  benign_count=DEFAULT_BENIGN_COUNT, repeats=DEFAULT_REPEATS,
                  csv_path=None, png_path=None):
     """

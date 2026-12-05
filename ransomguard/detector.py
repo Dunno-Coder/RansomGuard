@@ -8,9 +8,8 @@ detector.py — 랜섬웨어 행위 기반 탐지 엔진 (python main.py run 으
   4단계: "엔트로피 급증" 신호 (기준선 대비 변화량으로 판정)
   5단계: 랜섬노트 감지 (점수 없이 증거로만 기록)
   6단계: "미끼 파일 변경" 신호
-  7단계: 범인 프로세스 찾기 (Sysmon 기록 기반, 경보 때 차단 모듈에 넘길 정보)
-         Sysmon 이 없거나 권한이 없으면 "범인 프로세스를 특정하지 못함"으로 기록하고
-         탐지는 그대로 계속한다.
+  7단계: Windows 보안 이벤트 4663의 파일 경로로 경보를 일으킨 프로세스를 식별하고 차단 모듈에 전달.
+         프로세스를 특정할 수 없으면 사유를 기록하고 탐지를 계속한다.
 
 파일 구성은 ransomguard/__init__.py 에 정리되어 있다.
 
@@ -34,7 +33,7 @@ from . import config as cfg
 from . import ui
 from .backup import SuspiciousFolderError, create_snapshot
 from .blocker import Blocker
-from .culprit import CulpritFinder
+from .security_audit import AuditCulpritFinder, EVENT_ID
 from .logger import log_event
 from .recover import restore_all
 from .verify import verify
@@ -70,7 +69,8 @@ class RansomEventHandler(FileSystemEventHandler):
         # 경보가 뜨면 부를 함수 (차단 모듈이 여기에 연결된다).
         # 탐지 엔진은 "누가 범인인지"까지만 판단하고, 실제로 멈추고 죽이는 건 이 함수가 한다.
         self.on_alert = on_alert
-        self.culprit = CulpritFinder()
+        self.culprit = AuditCulpritFinder()
+        self.related_paths = deque()
         # 최근 이벤트 기록장: (시각, 파일명) 을 순서대로 쌓는다.
         # deque 는 앞에서 빼고 뒤에 넣는 게 빠른 목록이다.
         # → 오래된 기록을 앞에서부터 버리는 슬라이딩 윈도우에 딱 맞다.
@@ -143,7 +143,8 @@ class RansomEventHandler(FileSystemEventHandler):
     def reset(self):
         """복원이 끝난 뒤 공격 때 쌓인 기록을 비우고, 다음 공격을 처음부터 다시 판단한다."""
         with self._state_lock:
-            for records in (self.recent, self.ext_changes, self.entropy_jumps, self.canary_hits):
+            for records in (self.recent, self.ext_changes, self.entropy_jumps,
+                            self.canary_hits, self.related_paths):
                 records.clear()
             self.last_score = 0
             self.alerted = False
@@ -188,7 +189,7 @@ class RansomEventHandler(FileSystemEventHandler):
 
         # 바뀌기 전 상대 경로로 센다. 원래 있던 파일 하나가 공격당한 것이므로,
         # 수정 후 이름 변경을 당해도 같은 파일로 한 번만 세어진다.
-        self._analyze(src_rel)
+        self._analyze(src_rel, event.src_path, event.dest_path)
 
     def _check_entropy(self, path, original=None):
         """
@@ -271,7 +272,7 @@ class RansomEventHandler(FileSystemEventHandler):
             self._check_ransom_note(path)
         if kind in ("수정", "삭제"):
             self._check_canary(name, kind)
-        self._analyze(rel)
+        self._analyze(rel, path)
 
     def _check_canary(self, name, what):
         """
@@ -320,10 +321,9 @@ class RansomEventHandler(FileSystemEventHandler):
         # risk_score 는 지금 점수를 그대로 적는다 (노트가 점수를 올리지는 않는다)
         log_event("detect", file=rel, risk_score=self.last_score, reason=reason)
 
-    def _analyze(self, name):
+    def _analyze(self, name, *paths):
         """이벤트 하나가 들어올 때마다 신호를 다시 계산하고 점수를 매긴다."""
         now = time.time()
-        should_start_watch = False
         should_log_detect = False
         should_trigger_alert = False
         alert_seq = 0
@@ -332,6 +332,8 @@ class RansomEventHandler(FileSystemEventHandler):
 
         with self._state_lock:
             self.recent.append((now, name))
+            self.related_paths.extend((now, path) for path in paths)
+            prune(self.related_paths, now)
 
             # 윈도우 밖으로 밀려난(WINDOW_SECONDS 보다 오래된) 기록은 버린다.
             prune(self.recent, now)
@@ -350,9 +352,6 @@ class RansomEventHandler(FileSystemEventHandler):
                 "canary": cfg.WEIGHTS["canary"] if self.canary_hits else 0,
             }
             score = total_risk(signals)
-
-            if score > 0 and not self.alerted:
-                should_start_watch = True
 
             ent_modes = {item[2] for item in self.entropy_jumps if len(item) >= 3}
             entropy_mode = (
@@ -381,19 +380,18 @@ class RansomEventHandler(FileSystemEventHandler):
                         short_parts.append(f"{label}{suffix} +{signals[key]}")
                 detect_short = " · ".join(short_parts)
 
-            if score >= cfg.ALERT_THRESHOLD and not self.alerted:
+            response_running = self._alert_thread is not None and self._alert_thread.is_alive()
+            if score >= cfg.ALERT_THRESHOLD and not self.alerted and not response_running:
                 self.alerted = True
                 self.alert_seq += 1
                 alert_seq = self.alert_seq
                 self.last_entropy_mode = entropy_mode
+                related_paths = tuple(path for _, path in self.related_paths)
                 should_trigger_alert = True
             elif score < cfg.ALERT_THRESHOLD:
                 self.alerted = False
 
             self.last_score = score
-
-        if should_start_watch:
-            self.culprit.start_watch()
 
         if should_log_detect:
             ui.risk(score, cfg.ALERT_THRESHOLD, detect_short)
@@ -405,25 +403,23 @@ class RansomEventHandler(FileSystemEventHandler):
             # 차단·복구 흐름 전체를 별도 Responder 백그라운드 스레드에서 처리한다.
             t = threading.Thread(
                 target=self._handle_alert_async,
-                args=(name, score, entropy_mode, alert_seq),
+                args=(name, score, entropy_mode, alert_seq, related_paths, paths),
                 daemon=True,
                 name="AlertResponder",
             )
             self._alert_thread = t
             t.start()
 
-    def _handle_alert_async(self, name, score, entropy_mode, alert_seq=0):
+    def _handle_alert_async(self, name, score, entropy_mode, alert_seq, related_paths, trigger_paths):
         """백그라운드 Responder 스레드에서 범인 식별(culprit.find) → 경보 기록 → 차단·복구 실행."""
-        culprit = self.culprit.find()
+        culprit = self.culprit.find(related_paths, trigger_paths)
         reason = f"위험 점수 {score} ≥ 임계값 {cfg.ALERT_THRESHOLD}"
         if entropy_mode:
             reason += f" [entropy_mode={entropy_mode}]"
         if culprit:
             reason += f" / 범인 추정: {culprit['name']} (PID {culprit['pid']}, {culprit['evidence']})"
         else:
-            why = self.culprit.last_error or "최근 Sysmon 및 psutil 폴백 기록에서 후보 프로세스를 찾지 못함"
-            if not is_admin():
-                why = "관리자 권한 없음(Sysmon 불가) 및 psutil 폴백에서 연관 후보를 찾지 못함"
+            why = self.culprit.last_error or "최근 Windows 보안 기록에서 후보 프로세스를 찾지 못함"
             reason += f" / 범인 프로세스를 특정하지 못함 (원인: {why})"
         mode_note = f" · {entropy_mode}" if entropy_mode else ""
         if culprit:
@@ -464,19 +460,8 @@ def _culprit_label(culprit):
     return f"{culprit['name']} · {script}" if script else culprit["name"]
 
 
-def sysmon_running():
-    """Sysmon 서비스가 돌고 있는가 (시작 화면 표시용)"""
-    import psutil
-    for name in ("Sysmon64", "Sysmon"):
-        try:
-            return psutil.win_service_get(name).status() == "running"
-        except psutil.Error:
-            pass
-    return False
-
-
 def is_admin():
-    """지금 관리자 권한으로 실행 중인가? (Sysmon 기록은 관리자만 읽을 수 있다)"""
+    """현재 터미널이 관리자 권한으로 실행 중인지 확인한다."""
     import ctypes
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -504,7 +489,10 @@ def make_responder(blocker, get_handler, retry_cooldown=ALERT_RETRY_COOLDOWN):
     """
     def respond(culprit, score, alert_seq=None):
         if not blocker.block(culprit, score):
-            why = (blocker.last_reason or "").removeprefix("[연습 모드] ").removeprefix("차단 실패: ")
+            why = blocker.last_reason or ""
+            for prefix in ("[연습 모드] ", "차단 실패: "):
+                if why.startswith(prefix):
+                    why = why[len(prefix):]
             if blocker.dry_run:
                 ui.event("info", "연습 모드", why)
             else:
@@ -556,13 +544,13 @@ def make_responder(blocker, get_handler, retry_cooldown=ALERT_RETRY_COOLDOWN):
 # 실행부
 # ---------------------------------------------------------------------------
 def main(args):
-    """방어 시작. args 는 main.py 의 run 옵션(config, threshold, window, quiet, dry_run)."""
+    """현재 설정으로 Windows 파일 감사 기반 방어를 시작한다."""
 
     # 1) 코드 기본값 → 2) 설정 파일
     if args.config is not None:
         if not args.config.exists():
             ui.error(f"설정 파일이 없습니다: {args.config}")
-            return
+            return 1
         config_used = args.config
     elif cfg.DEFAULT_CONFIG.exists():
         config_used = cfg.DEFAULT_CONFIG
@@ -572,8 +560,6 @@ def main(args):
         cfg.apply_config(config_used)
 
     # 3) 명령줄 옵션이 가장 우선
-    if args.threshold is not None:
-        cfg.ALERT_THRESHOLD = args.threshold
     if args.window is not None:
         cfg.WINDOW_SECONDS = args.window
     if args.quiet:
@@ -581,9 +567,9 @@ def main(args):
     if args.dry_run:
         cfg.BLOCK_DRY_RUN = True
 
-    if not cfg.WATCH_DIR.exists():
+    if not cfg.WATCH_DIR.is_dir():
         ui.error(f"감시 폴더가 없습니다: {cfg.WATCH_DIR}", "먼저 python main.py setup 을 실행하세요.")
-        return
+        return 1
 
     # 감시를 켜기 "전에" 백업부터 떠 둔다.
     # 감시보다 먼저 해야 하는 이유: 백업이 있어야 나중에 복구(recover)가 가능하고,
@@ -604,8 +590,6 @@ def main(args):
     blocker.start_guard()
     handler = RansomEventHandler()
     handler.on_alert = make_responder(blocker, lambda: handler)
-    # 방어 시작 시점부터 Sysmon 수집을 상시 가동해 경보 시 즉시 범인을 식별할 수 있게 한다
-    handler.culprit.start_watch()
     observer.schedule(handler, str(cfg.WATCH_DIR), recursive=True)
     observer.start()
 
@@ -614,13 +598,13 @@ def main(args):
     # 시작 화면은 한 줄 요약. 세부 설정값은 log.jsonl 의 "감시 시작" 기록에 전부 남는다.
     ui.header("RansomGuard", [
         f"보호 폴더 {cfg.WATCH_DIR.name}", backup_status,
-        f"관리자 {'예' if admin else '아니오'}", f"Sysmon {'정상' if sysmon_running() else '없음'}",
+        f"관리자 {'예' if admin else '아니오'}", f"프로세스 출처 Windows 보안 {EVENT_ID}",
         f"경보 {cfg.ALERT_THRESHOLD}점 / {cfg.WINDOW_SECONDS}초", f"설정 {config_name}"])
     if backup_problem:
         ui.warn(f"백업 거부 — 보호 폴더가 이미 공격받은 흔적: {backup_problem}", backup_problem.kept)
     if not admin:
-        warning = "관리자 권한 없음 → Sysmon 대신 psutil 폴백 모드로 동작"
-        ui.warn(warning, "정밀 범인 식별(Sysmon)이 필요하면 관리자 터미널에서 실행하세요.")
+        warning = "프로세스 식별에 필요한 Windows 보안 로그를 읽으려면 관리자 터미널을 사용하세요."
+        ui.warn(warning)
         log_event("monitor", reason=f"안내: {warning}")
     if cfg.BLOCK_DRY_RUN:
         ui.warn("연습 모드(--dry-run): 공격 프로세스를 죽이지 않고 기록만 합니다")
@@ -629,7 +613,15 @@ def main(args):
     log_event("monitor", reason=f"감시 시작 (설정 파일: {config_name})",
               settings=cfg.current_settings())
 
+    exporter = None
     try:
+        host_logs = getattr(args, "host_logs", None)
+        if host_logs is not None:
+            from .log_export import LogExporter
+
+            ui.event("info", "호스트 로그 전송", str(host_logs))
+            exporter = LogExporter(host_logs, cfg.LOG_FILE, cfg.BLOCKLIST_FILE, ui)
+            exporter.start()
         # 감시는 observer 가 별도 스레드(동시에 도는 작업 흐름)에서 처리한다.
         # 메인 흐름은 프로그램이 꺼지지 않도록 그냥 기다리기만 한다.
         while True:
@@ -637,7 +629,10 @@ def main(args):
     except KeyboardInterrupt:
         ui.event("info", "감시 종료")
     finally:
-        handler.culprit.running = False
-        blocker.stop_guard()
-        observer.stop()
-        observer.join()
+        try:
+            blocker.stop_guard()
+            observer.stop()
+            observer.join()
+        finally:
+            if exporter is not None:
+                exporter.close()

@@ -273,12 +273,12 @@ class Blocker:
     # ------------------------------------------------------------------
     def block(self, culprit, score):
         """
-        culprit: culprit.py 가 돌려준 dict (pid, name, exe, create_time ...) 또는 None
+        culprit: security_audit.py 가 돌려준 dict (pid, name, exe, create_time ...) 또는 None
         돌려주는 값: 범인 프로세스를 실제로 종료했으면 True
         """
         if not culprit:
             self._record(risk_score=score,
-                      reason="차단 실패: 범인 프로세스를 특정하지 못함 (Sysmon 확인 필요)")
+                      reason="차단 실패: 범인 프로세스를 특정하지 못함 (Windows 파일 감사 4663 확인 필요)")
             return False
 
         pid = culprit["pid"]
@@ -411,7 +411,7 @@ class Blocker:
     # ------------------------------------------------------------------
     def start_guard(self):
         """새로 뜨는 프로세스를 지켜보는 감시를 별도 스레드로 시작한다."""
-        if self._guard is None:
+        if not self.dry_run and self._guard is None:
             self._guard = threading.Thread(target=self._guard_loop, daemon=True,
                                            name="RelaunchGuard")
             self._guard.start()

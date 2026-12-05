@@ -1,5 +1,5 @@
 """
-test_p1_fixes.py — P1 보강 항목 검증 단위 테스트 (OOXML 미끼, alert 쿨다운 해제, psutil I/O 폴백)
+test_p1_fixes.py — P1 보강 항목 검증 단위 테스트 (OOXML 미끼, alert 쿨다운 해제, 감사 프로세스 선별)
 
 실행:
   python -m unittest ransomguard.testing.test_p1_fixes -v
@@ -10,10 +10,11 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from ransomguard import backup
 from ransomguard import config as cfg
-from ransomguard.culprit import CulpritFinder
+from ransomguard.security_audit import AuditCulpritFinder
 from ransomguard.detector import make_responder
 from ransomguard.testing import setup_test_files
 
@@ -65,14 +66,16 @@ class TestP1Fixes(unittest.TestCase):
         time.sleep(0.35)
         self.assertFalse(handler.alerted)
 
-    def test_culprit_protected_check_excludes_self_and_system(self):
-        """psutil 폴백의 보호 대상 필터가 자신·부모·Windows 핵심 프로세스를 제외한다."""
-        finder = CulpritFinder()
-        self.assertTrue(finder._is_protected(finder.me, "python.exe"))
-        self.assertTrue(finder._is_protected(4, "System"))
-        self.assertTrue(finder._is_protected(99999, "explorer.exe"))
-        self.assertTrue(finder._is_protected(99999, "svchost.exe"))
-        self.assertFalse(finder._is_protected(99999, "evil_ransom.exe"))
+    def test_audit_finder_excludes_self_and_system(self):
+        target = r"c:\protected\report.txt"
+        record = {"target": target, "image": r"c:\writer.exe", "occurred": 10}
+        finder = AuditCulpritFinder()
+        records = [dict(record, pid=pid) for pid in (0, 4, finder.me)]
+        with patch("ransomguard.security_audit.read_audit_records", return_value=records), \
+             patch("ransomguard.security_audit.psutil.Process") as process, \
+             patch("ransomguard.security_audit.time.sleep"):
+            self.assertIsNone(finder.find([target], [target]))
+        process.assert_not_called()
 
 
 if __name__ == "__main__":

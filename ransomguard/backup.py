@@ -64,9 +64,9 @@ def _assert_in_vault(path):
     base = cfg.BASE_DIR.resolve()
     vault = cfg.BACKUP_DIR.resolve()
     target = Path(path).resolve()
-    if not vault.is_relative_to(base) or vault == base:
+    if base not in vault.parents:
         raise RuntimeError(f"안전 원칙 위반: 허용되지 않은 백업 폴더 ({vault})")
-    if not target.is_relative_to(vault) or target == vault:
+    if vault not in target.parents:
         raise RuntimeError(f"안전 원칙 위반: backup_vault 하위 경로만 허용됩니다 ({target})")
     return target
 
@@ -247,10 +247,10 @@ def _check_paths():
 
     # 둘 다 프로젝트 폴더 안에 있어야 한다
     for p in (src, vault):
-        if not p.is_relative_to(base):
+        if p != base and base not in p.parents:
             raise RuntimeError(f"프로젝트 폴더 바깥 경로는 쓰지 않습니다: {p}")
     # 백업이 보호 폴더 안에 있으면 격리가 아니다 (또 그 반대도 안 된다)
-    if vault.is_relative_to(src) or src.is_relative_to(vault):
+    if vault == src or src in vault.parents or vault in src.parents:
         raise RuntimeError(f"백업 폴더와 보호 폴더가 겹칩니다: {src} / {vault}")
 
 

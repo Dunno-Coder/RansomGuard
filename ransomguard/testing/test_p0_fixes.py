@@ -11,11 +11,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ransomguard import config as cfg
 from ransomguard import logger
 from ransomguard import signals
-from ransomguard.culprit import CulpritFinder
+from ransomguard.security_audit import AuditCulpritFinder
 from ransomguard.detector import RansomEventHandler
 from ransomguard.testing import attack_sim
 
@@ -42,22 +43,21 @@ class TestP0Fixes(unittest.TestCase):
         cfg.LOG_MONITOR = self._orig_log_monitor
         self._tmp.cleanup()
 
-    def test_culprit_find_no_1s_sleep_and_polls_immediately(self):
-        """culprit.find() 가 1초 sleep 없이 즉시 _poll_once() 를 1회 호출한다."""
-        finder = CulpritFinder()
-        poll_calls = []
-
-        def fake_poll():
-            poll_calls.append(time.perf_counter())
-
-        finder._poll_once = fake_poll
-        t0 = time.perf_counter()
-        result = finder.find()
-        elapsed = time.perf_counter() - t0
-
-        self.assertIsNone(result)
-        self.assertEqual(len(poll_calls), 1)
-        self.assertLess(elapsed, 0.2, f"find() 가 너무 오래 걸렸습니다 ({elapsed:.3f}s)")
+    def test_audit_finder_queries_immediately_on_a_match(self):
+        target = str(self.watch_dir / "document.txt")
+        image = str(self.tmp_dir / "writer.exe")
+        finder = AuditCulpritFinder()
+        record = {"pid": finder.me + 1, "target": target.lower(), "image": image, "occurred": 10}
+        with patch("ransomguard.security_audit.read_audit_records", return_value=[record]) as query, \
+             patch("ransomguard.security_audit.psutil.Process") as process, \
+             patch("ransomguard.security_audit.time.sleep") as sleep:
+            process.return_value.exe.return_value = image
+            process.return_value.create_time.return_value = 9
+            process.return_value.cmdline.return_value = [image]
+            match = finder.find([target], [target])
+        self.assertEqual(match["pid"], record["pid"])
+        query.assert_called_once_with(self.watch_dir, cfg.WINDOW_SECONDS)
+        sleep.assert_not_called()
 
     def test_large_2mb_file_stride_sampling_cap_and_header_detection(self):
         """2MB(>256KB) 대용량 파일에서 256KB 스트라이드 상한으로 빠르게 header_4kb / full 을 구분한다."""
@@ -113,10 +113,7 @@ class TestP0Fixes(unittest.TestCase):
         class SlowCulprit:
             last_error = None
 
-            def start_watch(self):
-                pass
-
-            def find(self):
+            def find(self, related_paths, trigger_paths):
                 seen_tids["find"] = threading.get_ident()
                 time.sleep(0.15)
                 return None

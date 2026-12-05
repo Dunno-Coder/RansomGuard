@@ -1,5 +1,5 @@
 {
-  "alert_threshold": 80,
+  "alert_threshold": 60,
   "window_seconds": 10,
 
   "weights": {

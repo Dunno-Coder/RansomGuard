@@ -3,7 +3,7 @@ test_final_polish.py — 2차 리뷰 최종 마감 수정 검증 단위 테스�
   1) alert_seq 세대 카운터 락 경합 방지 (이전 실패 쿨다운이 새 경보를 덮어쓰지 않음)
   2) _is_valid_canary() 의 끝단 append 변조 및 추가 ZIP 엔트리 차단
   3) bulk_zip 의 기존 .zip 수정·갱신 시 고엔트로피(H>=5.5)에서도 ΔH≈0 으로 오탐 0 확인
-  4) _find_via_psutil() 이 워크스페이스 무관 프로세스(False Kill)를 지목하지 않음 확인
+  4) 감사 이벤트의 대상이 경보 파일과 무관하면 프로세스를 지목하지 않음 확인
 
 실행:
   python -m unittest ransomguard.testing.test_final_polish -v
@@ -14,14 +14,13 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from ransomguard import backup
 from ransomguard import config as cfg
 from ransomguard import logger
 from ransomguard import signals
-from ransomguard.culprit import CulpritFinder
+from ransomguard.security_audit import AuditCulpritFinder
 from ransomguard.detector import RansomEventHandler, make_responder
 from ransomguard.testing import benign_sim, setup_test_files
 
@@ -142,33 +141,16 @@ class TestFinalPolish(unittest.TestCase):
         finally:
             benign_sim.TARGET = orig_target
 
-    def test_psutil_fallback_never_false_kills_unrelated_high_io_process(self):
-        """워크스페이스·WATCH_DIR 과 무관한 고I/O 프로세스(예: chrome.exe)는 절대 범인으로 지목하지 않는다."""
-        finder = CulpritFinder()
-        now = time.time()
-        finder._io_snapshots.append((now - 1.0, {(55555, now - 100.0): 0}))
-
-        class _FakeChrome:
-            info = {
-                "pid": 55555,
-                "name": "chrome.exe",
-                "exe": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                "cmdline": [r"C:\Program Files\Google\Chrome\Application\chrome.exe"],
-                "create_time": now - 100.0,
-            }
-
-            def io_counters(self):
-                return SimpleNamespace(write_bytes=50 * 1024 * 1024)  # 50MB 쓰기
-
-            def cwd(self):
-                return r"C:\Users\mhyun\AppData\Local\Google\Chrome"
-
-            def open_files(self):
-                return [SimpleNamespace(path=r"C:\Users\mhyun\AppData\Local\Google\Chrome\Cache\data_0")]
-
-        with patch("ransomguard.culprit.psutil.process_iter", return_value=[_FakeChrome()]):
-            result = finder._find_via_psutil()
-        self.assertIsNone(result, "무관한 정상 프로세스(chrome.exe)가 범인으로 오탐되었습니다")
+    def test_audit_finder_ignores_unrelated_files(self):
+        target = r"c:\protected\report.txt"
+        finder = AuditCulpritFinder()
+        records = [{"pid": finder.me + 1, "target": r"c:\protected\unrelated.txt",
+                    "image": r"c:\writer.exe", "occurred": 10}]
+        with patch("ransomguard.security_audit.read_audit_records", return_value=records), \
+             patch("ransomguard.security_audit.psutil.Process") as process, \
+             patch("ransomguard.security_audit.time.sleep"):
+            self.assertIsNone(finder.find([target], [target]))
+        process.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+from ransomguard.config import ALERT_THRESHOLD
+
 
 EVENTS = {
     "backup": "백업",
@@ -240,11 +242,6 @@ def live_log(records, scope):
         if danger.empty:
             st.info("탐지 점수 기록을 기다리는 중입니다.")
         else:
-            threshold = 80
-            for row in visible:
-                settings = row.get("settings")
-                if isinstance(settings, dict) and isinstance(settings.get("alert_threshold"), (int, float)):
-                    threshold = settings["alert_threshold"]
             base = alt.Chart(danger).encode(
                 x=time_axis(danger),
                 y=alt.Y("점수:Q", title="위험 점수"),
@@ -253,10 +250,10 @@ def live_log(records, scope):
             line = base.mark_line(point=True, color="#7356d8").encode(order="line:Q")
             markers = base.transform_filter(alt.datum.event == "alert").mark_point(
                 color="#dc3545", size=100, filled=True)
-            rule = alt.Chart(pd.DataFrame({"기준선": [threshold]})).mark_rule(
+            rule = alt.Chart(pd.DataFrame({"기준선": [ALERT_THRESHOLD]})).mark_rule(
                 color="#dc3545", strokeDash=[5, 4]).encode(y="기준선:Q")
             st.altair_chart((line + markers + rule).properties(height=250), use_container_width=True)
-            st.caption(f"빨간 점은 경보 · 점선은 구간 마지막 설정의 임계값 {threshold} · 최근 1,000건")
+            st.caption(f"빨간 점은 경보 · 점선은 현재 경보 기준 {ALERT_THRESHOLD}점 · 최근 1,000건")
     with right:
         st.subheader("초당 파일 변경 수")
         changes = timed[(timed["event"] == "monitor")
@@ -479,7 +476,8 @@ def blocked_view(path, version):
 def main():
     st.set_page_config(page_title="RansomGuard", page_icon="🛡️", layout="wide")
     apply_dashboard_style()
-    log_path = DEFAULT_LOG
+    shared_logs = os.environ.get("RANSOMGUARD_LOG_DIR")
+    log_path = Path(shared_logs) / DEFAULT_LOG.name if shared_logs else DEFAULT_LOG
     blocked_path = log_path.with_name("blocked_processes.json")
     versions = (file_version(log_path), file_version(blocked_path))
 
@@ -492,7 +490,7 @@ def main():
         )
     with status_col:
         if versions[0] is not None and versions[0][0] != "error":
-            status_text = "로그 파일 인식됨"
+            status_text = "공유 로그 인식됨" if shared_logs else "로그 파일 인식됨"
             status_class = "rg-status-dot"
         else:
             status_text = "로그 파일 대기 중"
@@ -504,6 +502,8 @@ def main():
         )
 
     st.markdown('<div class="rg-divider"></div>', unsafe_allow_html=True)
+    if shared_logs:
+        st.caption(f"로그 폴더 {log_path.parent}")
     # 기존 브라우저 세션에서 제거된 메뉴가 선택된 경우 첫 화면으로 전환
     if st.session_state.get("rg_view") == "효과 측정":
         st.session_state["rg_view"] = "실시간 로그"

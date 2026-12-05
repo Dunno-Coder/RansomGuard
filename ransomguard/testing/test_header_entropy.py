@@ -22,10 +22,7 @@ from ransomguard.testing import attack_sim
 class _NoopCulprit:
     last_error = None
 
-    def start_watch(self):
-        pass
-
-    def find(self):
+    def find(self, related_paths, trigger_paths):
         return None
 
 
