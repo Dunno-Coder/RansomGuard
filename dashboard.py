@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -214,7 +215,7 @@ def live_log(records, scope):
         ("경보", len(alerts)),
         ("차단 성공 기록", len(successes)),
         ("최근 복원 수", restores[-1].get("restored", "—") if restores else "—"),
-        ("최근 검증 결과", "—" if result is None else ("통과" if result == 0 else "실패")),
+        ("복원 파일 검증", "—" if result is None else ("통과" if result == 0 else "실패")),
     ]
     for col, (label, value) in zip(metrics, metric_data):
         with col:
@@ -473,6 +474,67 @@ def blocked_view(path, version):
 
 
 
+def inspect_log_integrity(path):
+    """Validate a stable byte snapshot with the project's CLI verifier."""
+    from ransomguard.logger import verify_log_chain
+
+    before = file_version(path)
+    if before is None:
+        return {"state": "missing", "reason": "로그 파일이 없습니다."}
+    try:
+        raw = path.read_bytes()
+        if file_version(path) != before:
+            return {"state": "busy", "reason": "검사 중 로그가 변경됐습니다. 기록이 끝난 뒤 다시 검사하세요."}
+        if raw and not raw.endswith(b"\n"):
+            return {"state": "pending", "reason": "마지막 줄이 완성되지 않았습니다. 기록 중이거나 파일 끝이 잘렸을 수 있어 통과로 판정하지 않습니다."}
+        with tempfile.TemporaryDirectory(prefix="ransomguard_verify_") as folder:
+            snapshot = Path(folder) / "log.jsonl"
+            snapshot.write_bytes(raw)
+            result = verify_log_chain(snapshot)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return {"state": "error", "reason": f"검증을 완료할 수 없습니다. {exc}"}
+    result["state"] = "verified" if result["ok"] else "invalid"
+    if result["ok"] and result["total"] == 0:
+        result["state"] = "empty"
+    result["version"] = before
+    result["checked_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return result
+
+
+def integrity_view(path):
+    st.subheader("로그 무결성 검증")
+    st.caption("log.jsonl 전체의 prev_hash 연결과 record_hash를 검사합니다. main.py verify-log와 같은 검증 함수를 사용합니다.")
+    key = "integrity_result_" + str(path.resolve())
+    if st.button("로그 전체 검사", type="primary"):
+        with st.spinner("전체 로그의 해시 체인을 검사하고 있습니다."):
+            st.session_state[key] = inspect_log_integrity(path)
+    result = st.session_state.get(key)
+    if result is None:
+        st.info("로그 전체 검사를 누르면 현재 파일을 검사합니다.")
+        return
+    state = result["state"]
+    stale = "version" in result and file_version(path) != result["version"]
+    if stale:
+        st.warning("검사 이후 로그 파일이 변경됐습니다. 아래는 이전 검사 결과이며, 현재 파일은 다시 검사해야 합니다.")
+    if state == "verified":
+        st.success("검사 당시 해시 체인 일치 · VERIFIED" if stale else "로그 해시 체인 일치 · VERIFIED")
+    elif state == "invalid":
+        st.error("검사 당시 무결성 이상 발견" if stale else "로그 무결성 이상 발견")
+    elif state == "empty":
+        st.info("검사할 로그 레코드가 없습니다.")
+    else:
+        st.warning(result["reason"])
+        return
+    cols = st.columns(3)
+    cols[0].metric("검증 통과 레코드 수", result.get("total", 0))
+    cols[1].metric("최초 문제 줄", result.get("tampered_line") or "—")
+    cols[2].metric("검증 시각", result["checked_at"])
+    st.write(result["reason"])
+    st.caption("검사는 선택한 감시 구간과 관계없이 전체 로그에 적용됩니다. 해시 필드가 없는 이전 형식의 로그도 이상으로 표시될 수 있습니다.")
+    st.caption("해시 체인의 내부 일치 여부를 확인합니다. 외부에 보관한 기준 해시가 없어 전체 체인 재작성이나 정상 레코드 경계에서의 끝부분 삭제를 모두 입증할 수는 없습니다.")
+    st.caption("blocked_processes.json의 sha256은 차단 대상 식별값입니다. 차단 목록 JSON 자체를 검증하는 해시 체인은 포함돼 있지 않습니다.")
+
+
 def main():
     st.set_page_config(page_title="RansomGuard", page_icon="🛡️", layout="wide")
     apply_dashboard_style()
@@ -508,7 +570,7 @@ def main():
     if st.session_state.get("rg_view") == "효과 측정":
         st.session_state["rg_view"] = "실시간 로그"
     view = compact_choice(
-        "화면", ["실시간 로그", "차단 목록"],
+        "화면", ["실시간 로그", "차단 목록", "로그 무결성"],
         default="실시간 로그", key="rg_view",
     )
 
@@ -545,6 +607,9 @@ def main():
             st.rerun()
 
     poll_files()
+    if view == "로그 무결성":
+        integrity_view(log_path)
+        return
     if view == "차단 목록":
         blocked_view(blocked_path, versions[1])
         return
