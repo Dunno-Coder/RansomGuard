@@ -7,3 +7,7 @@ backup_vault/
 blocked_processes.json
 blocked_processes.*.broken
 blocked_processes.tmp
+benchmark_results.csv
+benchmark_tradeoff.png
+ablation_results.csv
+ablation_study.png

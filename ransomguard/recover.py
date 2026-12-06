@@ -59,7 +59,8 @@ def _safe_target(rel):
       덮어쓰게 된다(경로 조작). 목록은 바깥에서 들어오는 값이므로 그대로 믿지 않는다.
     """
     target = (cfg.WATCH_DIR / rel).resolve()
-    if not target.is_relative_to(cfg.WATCH_DIR.resolve()):
+    watch_dir = cfg.WATCH_DIR.resolve()
+    if target != watch_dir and watch_dir not in target.parents:
         raise ValueError(f"보호 폴더 바깥 경로는 복원하지 않습니다: {rel}")
     return target
 
